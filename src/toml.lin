@@ -1,0 +1,1960 @@
+//! Pure-Lin TOML v1.0 parser, document AST, path query helpers, and deterministic serializer.
+
+import std.strings
+
+/// A dynamically typed TOML v1.0 value.
+pub enum Value {
+	Str(String)
+	Int(I64)
+	Float(F64)
+	Bool(Bool)
+	Datetime(String)
+	Array(List[Value])
+	Table(Map[String, Value])
+}
+
+fun IsTomlWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t'
+}
+
+fun IsBareKeyChar(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-'
+}
+
+fun IsAsciiDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun IsDisallowedSingleLineCtrl(b: U8) -> Bool {
+	b < 0x20 as U8 && b != b'\t' || b == 0x7F as U8
+}
+
+fun IsDisallowedMultilineCtrl(b: U8) -> Bool {
+	b < 0x20 as U8 && b != b'\t' && b != b'\n' && b != b'\r' || b == 0x7F as U8
+}
+
+fun IsValueDelim(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'#' || b == b',' || b == b']' || b == b'}'
+}
+
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+fun DaysInMonth(year: I64, month: I64) -> I64 {
+	if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+		return 31
+	}
+	if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+	if month == 2 {
+		let leap = year % 4 == 0 && year % 100 != 0 || year % 400 == 0
+		return if leap { 29 } else { 28 }
+	}
+	0
+}
+
+fun ParseFixedDigits(s: String, start: I64, count: I64) -> I64 {
+	if start + count > s.Len() { return -1 }
+	var acc: I64 = 0
+	var i = 0
+	for i < count {
+		let b = s.ByteAt(start + i)
+		if !IsAsciiDigit(b) { return -1 }
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	acc
+}
+
+fun ParseTimeComponent(s: String, start: I64) -> I64 {
+	if start + 8 > s.Len() { return -1 }
+	if s.ByteAt(start + 2) != b':' || s.ByteAt(start + 5) != b':' { return -1 }
+	let hh = ParseFixedDigits(s, start, 2)
+	let mm = ParseFixedDigits(s, start + 3, 2)
+	let ss = ParseFixedDigits(s, start + 6, 2)
+	if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return -1 }
+	var idx = start + 8
+	if idx < s.Len() && s.ByteAt(idx) == b'.' {
+		idx += 1
+		let fracStart = idx
+		for idx < s.Len() && IsAsciiDigit(s.ByteAt(idx)) {
+			idx += 1
+		}
+		if idx == fracStart { return -1 }
+	}
+	idx
+}
+
+/// Returns `true` if `tok` is a valid TOML v1.0 RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, or Local Time.
+pub fun IsValidDatetime(tok: String) -> Bool {
+	if tok.Len() >= 8 && tok.ByteAt(2) == b':' {
+		let endIdx = ParseTimeComponent(tok, 0)
+		return endIdx == tok.Len()
+	}
+	if tok.Len() < 10 || tok.ByteAt(4) != b'-' || tok.ByteAt(7) != b'-' {
+		return false
+	}
+	let year = ParseFixedDigits(tok, 0, 4)
+	let month = ParseFixedDigits(tok, 5, 2)
+	let day = ParseFixedDigits(tok, 8, 2)
+	if year < 0 || month < 1 || month > 12 { return false }
+	let maxDay = DaysInMonth(year, month)
+	if day < 1 || day > maxDay { return false }
+	if tok.Len() == 10 { return true }
+
+	let sep = tok.ByteAt(10)
+	if sep != b'T' && sep != b't' && sep != b' ' { return false }
+	let afterTime = ParseTimeComponent(tok, 11)
+	if afterTime < 0 { return false }
+	if afterTime == tok.Len() { return true }
+
+	let tz = tok.ByteAt(afterTime)
+	if tz == b'Z' || tz == b'z' { return afterTime + 1 == tok.Len() }
+	if tz == b'+' || tz == b'-' {
+		if afterTime + 6 != tok.Len() { return false }
+		if tok.ByteAt(afterTime + 3) != b':' { return false }
+		let oh = ParseFixedDigits(tok, afterTime + 1, 2)
+		let om = ParseFixedDigits(tok, afterTime + 4, 2)
+		return oh >= 0 && oh <= 23 && om >= 0 && om <= 59
+	}
+	false
+}
+
+fun ValidateDigitUnderscores(s: String, allowLeadingZero: Bool) -> Bool {
+	if s.Len() == 0 { return false }
+	let first = s.ByteAt(0)
+	let last = s.ByteAt(s.Len() - 1)
+	if !IsAsciiDigit(first) || !IsAsciiDigit(last) { return false }
+	if !allowLeadingZero && first == b'0' && s.Len() > 1 { return false }
+	var prevUnderscore = false
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'_' {
+			if prevUnderscore { return false }
+			prevUnderscore = true
+		} else if IsAsciiDigit(b) {
+			prevUnderscore = false
+		} else {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FormatLineErr(lineNum: I64, msg: String) -> String {
+	"toml: line " + lineNum.ToString() + ": " + msg
+}
+
+fun ParseRadixInt(digits: String, base: I64, lineNum: I64) -> Value ! String {
+	if digits.Len() == 0 {
+		return .Err(FormatLineErr(lineNum, "missing digits after integer base prefix"))
+	}
+	if digits.ByteAt(0) == b'_' || digits.ByteAt(digits.Len() - 1) == b'_' {
+		return .Err(FormatLineErr(lineNum, "invalid leading or trailing underscore in integer"))
+	}
+	let maxI64: I64 = 9223372036854775807
+	var acc: I64 = 0
+	var prevUnderscore = false
+	var i = 0
+	for i < digits.Len() {
+		let b = digits.ByteAt(i)
+		if b == b'_' {
+			if prevUnderscore {
+				return .Err(FormatLineErr(lineNum, "consecutive underscores in integer"))
+			}
+			prevUnderscore = true
+			i += 1
+			continue
+		}
+		prevUnderscore = false
+		var d: I64 = -1
+		if base == 16 {
+			d = HexVal(b)
+		} else if base == 8 {
+			if b >= b'0' && b <= b'7' {
+				d = (b - b'0') as I64
+			}
+		} else if base == 2 {
+			if b == b'0' || b == b'1' {
+				d = (b - b'0') as I64
+			}
+		}
+		if d < 0 {
+			return .Err(FormatLineErr(lineNum, "invalid digit for base-" + base.ToString() + " integer"))
+		}
+		if acc > (maxI64 - d) / base {
+			return .Err(FormatLineErr(lineNum, "integer literal overflows I64"))
+		}
+		acc = acc * base + d
+		i += 1
+	}
+	.Ok(.Int(acc))
+}
+
+fun ParseDecimalInt(tok: String, lineNum: I64) -> Value ! String {
+	var idx = 0
+	var neg = false
+	if tok.ByteAt(0) == b'+' {
+		idx = 1
+	} else if tok.ByteAt(0) == b'-' {
+		neg = true
+		idx = 1
+	}
+	let body = tok.Slice(idx, tok.Len())
+	if !ValidateDigitUnderscores(body, false) {
+		return .Err(FormatLineErr(lineNum, "invalid integer literal '" + tok + "'"))
+	}
+	let sb = StringBuilder.New()
+	if neg {
+		sb.AppendByte(b'-')
+	}
+	var i = 0
+	for i < body.Len() {
+		let b = body.ByteAt(i)
+		if b != b'_' {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	let clean = sb.Build()
+	if clean == "-0" { return .Ok(.Int(0)) }
+	match I64.Parse(clean) {
+		.Some(v) => .Ok(.Int(v))
+		.None => .Err(FormatLineErr(lineNum, "integer literal overflows I64: '" + tok + "'"))
+	}
+}
+
+fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
+	var idx = 0
+	var neg = false
+	if tok.ByteAt(0) == b'+' {
+		idx = 1
+	} else if tok.ByteAt(0) == b'-' {
+		neg = true
+		idx = 1
+	}
+	let rest = tok.Slice(idx, tok.Len())
+	if rest.Len() == 0 {
+		return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
+	}
+
+	var expPos: I64 = -1
+	var i = 0
+	for i < rest.Len() {
+		let b = rest.ByteAt(i)
+		if b == b'e' || b == b'E' {
+			if expPos >= 0 {
+				return .Err(FormatLineErr(lineNum, "multiple exponent markers in float '" + tok + "'"))
+			}
+			expPos = i
+		}
+		i += 1
+	}
+
+	let mantPart = if expPos >= 0 { rest.Slice(0, expPos) } else { rest }
+	var expVal: I64 = 0
+	if expPos >= 0 {
+		let rawExp = rest.Slice(expPos + 1, rest.Len())
+		if rawExp.Len() == 0 {
+			return .Err(FormatLineErr(lineNum, "missing exponent digits in float '" + tok + "'"))
+		}
+		var eIdx = 0
+		var expNeg = false
+		if rawExp.ByteAt(0) == b'+' {
+			eIdx = 1
+		} else if rawExp.ByteAt(0) == b'-' {
+			expNeg = true
+			eIdx = 1
+		}
+		let expDigits = rawExp.Slice(eIdx, rawExp.Len())
+		if !ValidateDigitUnderscores(expDigits, true) {
+			return .Err(FormatLineErr(lineNum, "invalid float exponent in '" + tok + "'"))
+		}
+		var ei = 0
+		for ei < expDigits.Len() {
+			let eb = expDigits.ByteAt(ei)
+			if eb != b'_' {
+				if expVal < 100000 {
+					expVal = expVal * 10 + (eb - b'0') as I64
+				}
+			}
+			ei += 1
+		}
+		if expNeg {
+			expVal = -expVal
+		}
+	}
+
+	var dotPos: I64 = -1
+	i = 0
+	for i < mantPart.Len() {
+		if mantPart.ByteAt(i) == b'.' {
+			if dotPos >= 0 {
+				return .Err(FormatLineErr(lineNum, "multiple decimal points in float '" + tok + "'"))
+			}
+			dotPos = i
+		}
+		i += 1
+	}
+
+	var intDigits = mantPart
+	var fracDigits = ""
+	if dotPos >= 0 {
+		intDigits = mantPart.Slice(0, dotPos)
+		fracDigits = mantPart.Slice(dotPos + 1, mantPart.Len())
+		if !ValidateDigitUnderscores(intDigits, false) || !ValidateDigitUnderscores(fracDigits, true) {
+			return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
+		}
+	} else {
+		if expPos < 0 || !ValidateDigitUnderscores(intDigits, false) {
+			return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
+		}
+	}
+
+	var sig: U64 = 0
+	var sigCount: I64 = 0
+	var scale10: I64 = 0
+	var rounded = false
+
+	i = 0
+	for i < intDigits.Len() {
+		let b = intDigits.ByteAt(i)
+		if b != b'_' {
+			let d = (b - b'0') as U64
+			if sig == 0 && d == 0 {
+			} else if sigCount < 19 {
+				// leading zero
+				sig = sig * 10 + d
+				sigCount += 1
+			} else {
+				if !rounded {
+					if d >= 5 {
+						sig += 1
+					}
+					rounded = true
+				}
+				scale10 += 1
+			}
+		}
+		i += 1
+	}
+
+	i = 0
+	for i < fracDigits.Len() {
+		let b = fracDigits.ByteAt(i)
+		if b != b'_' {
+			let d = (b - b'0') as U64
+			if sig == 0 && d == 0 {
+				scale10 -= 1
+			} else if sigCount < 19 {
+				sig = sig * 10 + d
+				sigCount += 1
+				scale10 -= 1
+			} else if !rounded {
+				if d >= 5 {
+					sig += 1
+				}
+				rounded = true
+			}
+		}
+		i += 1
+	}
+
+	if sig == 0 {
+		let z = if neg { -0.0 } else { 0.0 }
+		return .Ok(.Float(z))
+	}
+
+	let totalExp = scale10 + expVal
+	if totalExp > 350 {
+		let inf = if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+		return .Ok(.Float(inf))
+	}
+	if totalExp < -350 {
+		let zero = if neg { -0.0 } else { 0.0 }
+		return .Ok(.Float(zero))
+	}
+
+	var val = sig as F64
+	var e = totalExp
+	for e >= 16 {
+		val = val * 10000000000000000.0
+		e -= 16
+	}
+	for e >= 4 {
+		val = val * 10000.0
+		e -= 4
+	}
+	for e >= 1 {
+		val = val * 10.0
+		e -= 1
+	}
+	for e <= -16 {
+		val = val / 10000000000000000.0
+		e += 16
+	}
+	for e <= -4 {
+		val = val / 10000.0
+		e += 4
+	}
+	for e <= -1 {
+		val = val / 10.0
+		e += 1
+	}
+	if neg {
+		val = -val
+	}
+	.Ok(.Float(val))
+}
+
+fun LooksLikeDatetimeCandidate(tok: String) -> Bool {
+	if tok.Contains(":") { return true }
+	if tok.Len() >= 5 && IsAsciiDigit(tok.ByteAt(0)) && tok.IndexOf("-") > 0 {
+		let dash = tok.IndexOf("-")
+		let prev = tok.ByteAt(dash - 1)
+		if prev != b'e' && prev != b'E' { return true }
+	}
+	false
+}
+
+fun ClassifyAndParseScalar(tok: String, lineNum: I64) -> Value ! String {
+	if tok.Len() == 0 { return .Err(FormatLineErr(lineNum, "expected value")) }
+	if tok == "true" { return .Ok(.Bool(true)) }
+	if tok == "false" { return .Ok(.Bool(false)) }
+	if tok == "inf" || tok == "+inf" { return .Ok(.Float(1.0 / 0.0)) }
+	if tok == "-inf" { return .Ok(.Float(-1.0 / 0.0)) }
+	if tok == "nan" || tok == "+nan" || tok == "-nan" {
+		return .Ok(.Float(0.0 / 0.0))
+	}
+
+	if LooksLikeDatetimeCandidate(tok) {
+		if IsValidDatetime(tok) { return .Ok(.Datetime(tok)) }
+		return .Err(FormatLineErr(lineNum, "invalid datetime literal '" + tok + "'"))
+	}
+
+	if tok.StartsWith("0x") {
+		return ParseRadixInt(tok.Slice(2, tok.Len()), 16, lineNum)
+	}
+	if tok.StartsWith("0o") {
+		return ParseRadixInt(tok.Slice(2, tok.Len()), 8, lineNum)
+	}
+	if tok.StartsWith("0b") {
+		return ParseRadixInt(tok.Slice(2, tok.Len()), 2, lineNum)
+	}
+
+	if tok.Contains(".") || tok.Contains("e") || tok.Contains("E") {
+		return ParseTomlFloat(tok, lineNum)
+	}
+	ParseDecimalInt(tok, lineNum)
+}
+
+enum TableState {
+	ImplicitHeader
+	ExplicitHeader
+	DottedOpen(I64)
+	InlineSealed
+}
+
+enum BuildVal {
+	Leaf(Value)
+	StaticArr(List[BuildVal])
+	Tbl(I64)
+	ArrOfTbls(List[I64])
+}
+
+struct BuildTable {
+	state: TableState
+	entries: Map[String, BuildVal]
+}
+
+struct Parser {
+	src: String
+	pos: I64
+	line: I64
+	nextScopeId: I64
+	tables: List[BuildTable]
+}
+
+def Parser {
+	fun New(src: String) -> Parser {
+		var startPos = 0
+		if src.Len() >= 3 && src.ByteAt(0) == 0xEF as U8 && src.ByteAt(1) == 0xBB as U8 && src.ByteAt(2) == 0xBF as U8 {
+			startPos = 3
+		}
+		let tbls: List[BuildTable] = []
+		let rootEntries: Map[String, BuildVal] = [:]
+		tbls.Push(BuildTable{ state: .ExplicitHeader; entries: rootEntries })
+		Parser{
+			src: src
+			pos: startPos
+			line: 1
+			nextScopeId: 1
+			tables: tbls
+		}
+	}
+
+	fun AllocScopeId(var self) -> I64 {
+		let id = self.nextScopeId
+		self.nextScopeId += 1
+		id
+	}
+
+	fun NewTable(var self, st: TableState) -> I64 {
+		let id = self.tables.Len()
+		let empty: Map[String, BuildVal] = [:]
+		self.tables.Push(BuildTable{ state: st; entries: empty })
+		id
+	}
+
+	fun SkipWs(var self) {
+		for self.pos < self.src.Len() && IsTomlWs(self.src.ByteAt(self.pos)) {
+			self.pos += 1
+		}
+	}
+
+	fun ConsumeNewline(var self) -> Bool ! String {
+		if self.pos >= self.src.Len() { return .Ok(false) }
+		let b = self.src.ByteAt(self.pos)
+		if b == b'\n' {
+			self.pos += 1
+			self.line += 1
+			return .Ok(true)
+		}
+		if b == b'\r' {
+			if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\n' {
+				self.pos += 2
+				self.line += 1
+				return .Ok(true)
+			}
+			return .Err(FormatLineErr(self.line, "bare carriage return '\\r' without '\\n'"))
+		}
+		.Ok(false)
+	}
+
+	fun SkipComment(var self) -> Bool ! String {
+		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'#' {
+			return .Ok(false)
+		}
+		self.pos += 1
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'\n' { break }
+			if b == b'\r' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\n' {
+					break
+				}
+				return .Err(FormatLineErr(self.line, "bare carriage return in comment"))
+			}
+			if IsDisallowedSingleLineCtrl(b) {
+				return .Err(FormatLineErr(self.line, "invalid control character in comment"))
+			}
+			self.pos += 1
+		}
+		.Ok(true)
+	}
+
+	fun SkipWsCommentsAndNewlines(var self) -> Bool ! String {
+		for self.pos < self.src.Len() {
+			self.SkipWs()
+			_ = try self.SkipComment()
+			let hadNl = try self.ConsumeNewline()
+			if !hadNl { break }
+		}
+		.Ok(true)
+	}
+
+	fun ExpectEndOfStatement(var self) -> Bool ! String {
+		self.SkipWs()
+		_ = try self.SkipComment()
+		if self.pos >= self.src.Len() { return .Ok(true) }
+		let hadNl = try self.ConsumeNewline()
+		if !hadNl {
+			return .Err(FormatLineErr(self.line, "expected newline or end of file after statement"))
+		}
+		.Ok(true)
+	}
+
+	fun ParseUnicodeEscape(var self, count: I64) -> Char ! String {
+		if self.pos + count > self.src.Len() {
+			return .Err(FormatLineErr(self.line, "incomplete Unicode escape sequence"))
+		}
+		var code: I64 = 0
+		var i = 0
+		for i < count {
+			let hv = HexVal(self.src.ByteAt(self.pos + i))
+			if hv < 0 {
+				return .Err(FormatLineErr(self.line, "invalid hex digit in Unicode escape"))
+			}
+			code = code << 4 | hv
+			i += 1
+		}
+		self.pos += count
+		match Char.FromCode(code) {
+			.Some(ch) => .Ok(ch)
+			.None => .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
+		}
+	}
+
+	fun AppendEscape(var self, sb: StringBuilder, allowLineCont: Bool) -> Bool ! String {
+		if self.pos >= self.src.Len() {
+			return .Err(FormatLineErr(self.line, "unterminated escape sequence"))
+		}
+		let esc = self.src.ByteAt(self.pos)
+		if esc == b'b' {
+			sb.AppendByte(0x08 as U8)
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b't' {
+			sb.AppendByte(b'\t')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'n' {
+			sb.AppendByte(b'\n')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'f' {
+			sb.AppendByte(0x0C as U8)
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'r' {
+			sb.AppendByte(b'\r')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'"' {
+			sb.AppendByte(b'"')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'\\' {
+			sb.AppendByte(b'\\')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'u' {
+			self.pos += 1
+			let ch = try self.ParseUnicodeEscape(4)
+			sb.AppendChar(ch)
+			return .Ok(true)
+		}
+		if esc == b'U' {
+			self.pos += 1
+			let ch = try self.ParseUnicodeEscape(8)
+			sb.AppendChar(ch)
+			return .Ok(true)
+		}
+		if allowLineCont && (IsTomlWs(esc) || esc == b'\n' || esc == b'\r') {
+			self.SkipWs()
+			let hadNl = try self.ConsumeNewline()
+			if !hadNl {
+				return .Err(FormatLineErr(self.line, "line-ending backslash must be followed only by whitespace and newline"))
+			}
+			for self.pos < self.src.Len() {
+				if IsTomlWs(self.src.ByteAt(self.pos)) {
+					self.pos += 1
+				} else {
+					let moreNl = try self.ConsumeNewline()
+					if !moreNl { break }
+				}
+			}
+			return .Ok(true)
+		}
+		.Err(FormatLineErr(self.line, "invalid escape sequence in basic string"))
+	}
+
+	fun ParseBasicString(var self) -> String ! String {
+		let startLine = self.line
+		self.pos += 1 // '"'
+		let sb = StringBuilder.New()
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'"' {
+				self.pos += 1
+				return .Ok(sb.Build())
+			}
+			if b == b'\\' {
+				self.pos += 1
+				_ = try self.AppendEscape(sb, false)
+				continue
+			}
+			if b == b'\n' || b == b'\r' {
+				return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
+			}
+			if IsDisallowedSingleLineCtrl(b) {
+				return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
+			}
+			sb.AppendByte(b)
+			self.pos += 1
+		}
+		.Err(FormatLineErr(startLine, "unterminated basic string"))
+	}
+
+	fun ParseMultilineBasicString(var self) -> String ! String {
+		let startLine = self.line
+		self.pos += 3 // '"""'
+		_ = try self.ConsumeNewline()
+		let sb = StringBuilder.New()
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'"' {
+				var qCount = 0
+				for self.pos + qCount < self.src.Len() && self.src.ByteAt(self.pos + qCount) == b'"' && qCount < 6 {
+					qCount += 1
+				}
+				if qCount < 3 {
+					var qi = 0
+					for qi < qCount {
+						sb.AppendByte(b'"')
+						qi += 1
+					}
+					self.pos += qCount
+					continue
+				}
+				if qCount >= 6 {
+					return .Err(FormatLineErr(self.line, "too many consecutive quotes in multiline basic string"))
+				}
+				var extra = 0
+				for extra < qCount - 3 {
+					sb.AppendByte(b'"')
+					extra += 1
+				}
+				self.pos += qCount
+				return .Ok(sb.Build())
+			}
+			if b == b'\\' {
+				self.pos += 1
+				_ = try self.AppendEscape(sb, true)
+				continue
+			}
+			if b == b'\n' {
+				sb.AppendByte(b'\n')
+				self.pos += 1
+				self.line += 1
+				continue
+			}
+			if b == b'\r' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\n' {
+					sb.AppendByte(b'\n')
+					self.pos += 2
+					self.line += 1
+					continue
+				}
+				return .Err(FormatLineErr(self.line, "bare carriage return in multiline basic string"))
+			}
+			if IsDisallowedMultilineCtrl(b) {
+				return .Err(FormatLineErr(self.line, "invalid control character in multiline basic string"))
+			}
+			sb.AppendByte(b)
+			self.pos += 1
+		}
+		.Err(FormatLineErr(startLine, "unterminated multiline basic string"))
+	}
+
+	fun ParseLiteralString(var self) -> String ! String {
+		let startLine = self.line
+		self.pos += 1 // '\''
+		let sb = StringBuilder.New()
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'\'' {
+				self.pos += 1
+				return .Ok(sb.Build())
+			}
+			if b == b'\n' || b == b'\r' {
+				return .Err(FormatLineErr(self.line, "unterminated single-line literal string"))
+			}
+			if IsDisallowedSingleLineCtrl(b) {
+				return .Err(FormatLineErr(self.line, "invalid control character in literal string"))
+			}
+			sb.AppendByte(b)
+			self.pos += 1
+		}
+		.Err(FormatLineErr(startLine, "unterminated literal string"))
+	}
+
+	fun ParseMultilineLiteralString(var self) -> String ! String {
+		let startLine = self.line
+		self.pos += 3 // '''
+		_ = try self.ConsumeNewline()
+		let sb = StringBuilder.New()
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'\'' {
+				var qCount = 0
+				for self.pos + qCount < self.src.Len() && self.src.ByteAt(self.pos + qCount) == b'\'' && qCount < 6 {
+					qCount += 1
+				}
+				if qCount < 3 {
+					var qi = 0
+					for qi < qCount {
+						sb.AppendByte(b'\'')
+						qi += 1
+					}
+					self.pos += qCount
+					continue
+				}
+				if qCount >= 6 {
+					return .Err(FormatLineErr(self.line, "too many consecutive single quotes in multiline literal string"))
+				}
+				var extra = 0
+				for extra < qCount - 3 {
+					sb.AppendByte(b'\'')
+					extra += 1
+				}
+				self.pos += qCount
+				return .Ok(sb.Build())
+			}
+			if b == b'\n' {
+				sb.AppendByte(b'\n')
+				self.pos += 1
+				self.line += 1
+				continue
+			}
+			if b == b'\r' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\n' {
+					sb.AppendByte(b'\n')
+					self.pos += 2
+					self.line += 1
+					continue
+				}
+				return .Err(FormatLineErr(self.line, "bare carriage return in multiline literal string"))
+			}
+			if IsDisallowedMultilineCtrl(b) {
+				return .Err(FormatLineErr(self.line, "invalid control character in multiline literal string"))
+			}
+			sb.AppendByte(b)
+			self.pos += 1
+		}
+		.Err(FormatLineErr(startLine, "unterminated multiline literal string"))
+	}
+
+	fun ParseSimpleKey(var self) -> String ! String {
+		self.SkipWs()
+		if self.pos >= self.src.Len() {
+			return .Err(FormatLineErr(self.line, "expected key"))
+		}
+		let b = self.src.ByteAt(self.pos)
+		if b == b'"' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' && self.src.ByteAt(self.pos + 2) == b'"' {
+				return .Err(FormatLineErr(self.line, "multiline basic strings are not allowed as keys"))
+			}
+			return self.ParseBasicString()
+		}
+		if b == b'\'' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' && self.src.ByteAt(self.pos + 2) == b'\'' {
+				return .Err(FormatLineErr(self.line, "multiline literal strings are not allowed as keys"))
+			}
+			return self.ParseLiteralString()
+		}
+		if IsBareKeyChar(b) {
+			let start = self.pos
+			for self.pos < self.src.Len() && IsBareKeyChar(self.src.ByteAt(self.pos)) {
+				self.pos += 1
+			}
+			return .Ok(self.src.Slice(start, self.pos))
+		}
+		.Err(FormatLineErr(self.line, "unexpected character in key"))
+	}
+
+	fun ParseDottedKey(var self) -> List[String] ! String {
+		let parts: List[String] = []
+		let first = try self.ParseSimpleKey()
+		parts.Push(first)
+		for self.pos < self.src.Len() {
+			self.SkipWs()
+			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'.' {
+				self.pos += 1
+				let nextKey = try self.ParseSimpleKey()
+				parts.Push(nextKey)
+			} else {
+				break
+			}
+		}
+		.Ok(parts)
+	}
+
+	fun SealInlineTableRecursive(var self, tid: I64) {
+		var tbl = self.tables[tid]
+		tbl.state = .InlineSealed
+		self.tables.Set(tid, tbl)
+		let ks = tbl.entries.Keys()
+		for k in ks {
+			if let .Some(v) = tbl.entries.Get(k) {
+				match v {
+					.Tbl(childTid) => self.SealInlineTableRecursive(childTid)
+					_ => {}
+				}
+			}
+		}
+	}
+
+	fun ParseArray(var self, depth: I64) -> BuildVal ! String {
+		let startLine = self.line
+		self.pos += 1 // '['
+		let items: List[BuildVal] = []
+		_ = try self.SkipWsCommentsAndNewlines()
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b']' {
+			self.pos += 1
+			return .Ok(.StaticArr(items))
+		}
+		for self.pos < self.src.Len() {
+			let elem = try self.ParseValue(depth)
+			items.Push(elem)
+			_ = try self.SkipWsCommentsAndNewlines()
+			if self.pos >= self.src.Len() {
+				return .Err(FormatLineErr(startLine, "unterminated array"))
+			}
+			let b = self.src.ByteAt(self.pos)
+			if b == b',' {
+				self.pos += 1
+				_ = try self.SkipWsCommentsAndNewlines()
+				if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b']' {
+					self.pos += 1
+					return .Ok(.StaticArr(items))
+				}
+			} else if b == b']' {
+				self.pos += 1
+				return .Ok(.StaticArr(items))
+			} else {
+				return .Err(FormatLineErr(self.line, "expected ',' or ']' in array"))
+			}
+		}
+		.Err(FormatLineErr(startLine, "unterminated array"))
+	}
+
+	fun ParseInlineTable(var self, depth: I64) -> BuildVal ! String {
+		let startLine = self.line
+		self.pos += 1 // '{'
+		let scopeId = self.AllocScopeId()
+		let tid = self.NewTable(.DottedOpen(scopeId))
+		self.SkipWs()
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'}' {
+			self.pos += 1
+			self.SealInlineTableRecursive(tid)
+			return .Ok(.Tbl(tid))
+		}
+		for self.pos < self.src.Len() {
+			let keyLine = self.line
+			let keyPath = try self.ParseDottedKey()
+			self.SkipWs()
+			if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'=' {
+				return .Err(FormatLineErr(self.line, "expected '=' after key in inline table"))
+			}
+			self.pos += 1
+			self.SkipWs()
+			let val = try self.ParseValue(depth)
+			_ = try self.InsertDottedKey(tid, scopeId, keyPath, val, keyLine)
+			self.SkipWs()
+			if self.pos >= self.src.Len() {
+				return .Err(FormatLineErr(startLine, "unterminated inline table"))
+			}
+			let nextB = self.src.ByteAt(self.pos)
+			if nextB == b',' {
+				self.pos += 1
+				self.SkipWs()
+				if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'}' {
+					return .Err(FormatLineErr(self.line, "trailing comma is not allowed in inline tables"))
+				}
+			} else if nextB == b'}' {
+				self.pos += 1
+				self.SealInlineTableRecursive(tid)
+				return .Ok(.Tbl(tid))
+			} else if nextB == b'\n' || nextB == b'\r' {
+				return .Err(FormatLineErr(self.line, "newlines are not allowed inside inline tables"))
+			} else {
+				return .Err(FormatLineErr(self.line, "expected ',' or '}' in inline table"))
+			}
+		}
+		.Err(FormatLineErr(startLine, "unterminated inline table"))
+	}
+
+	fun ParseValue(var self, depth: I64) -> BuildVal ! String {
+		if depth > 128 {
+			return .Err(FormatLineErr(self.line, "maximum nesting depth exceeded"))
+		}
+		self.SkipWs()
+		if self.pos >= self.src.Len() {
+			return .Err(FormatLineErr(self.line, "expected value"))
+		}
+		let b = self.src.ByteAt(self.pos)
+		if b == b'"' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' && self.src.ByteAt(self.pos + 2) == b'"' {
+				let s = try self.ParseMultilineBasicString()
+				return .Ok(.Leaf(.Str(s)))
+			}
+			let s = try self.ParseBasicString()
+			return .Ok(.Leaf(.Str(s)))
+		}
+		if b == b'\'' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' && self.src.ByteAt(self.pos + 2) == b'\'' {
+				let s = try self.ParseMultilineLiteralString()
+				return .Ok(.Leaf(.Str(s)))
+			}
+			let s = try self.ParseLiteralString()
+			return .Ok(.Leaf(.Str(s)))
+		}
+		if b == b'[' { return self.ParseArray(depth + 1) }
+		if b == b'{' { return self.ParseInlineTable(depth + 1) }
+
+		let tokLine = self.line
+		let start = self.pos
+		for self.pos < self.src.Len() && !IsValueDelim(self.src.ByteAt(self.pos)) {
+			self.pos += 1
+		}
+		let firstPartLen = self.pos - start
+		if firstPartLen == 10 && self.src.ByteAt(start + 4) == b'-' && self.src.ByteAt(start + 7) == b'-' {
+			if self.pos + 3 < self.src.Len() && self.src.ByteAt(self.pos) == b' ' && IsAsciiDigit(self.src.ByteAt(self.pos + 1)) && IsAsciiDigit(self.src.ByteAt(self.pos + 2)) && self.src.ByteAt(self.pos + 3) == b':' {
+				self.pos += 1
+				for self.pos < self.src.Len() && !IsValueDelim(self.src.ByteAt(self.pos)) {
+					self.pos += 1
+				}
+			}
+		}
+		let tok = self.src.Slice(start, self.pos)
+		let scalar = try ClassifyAndParseScalar(tok, tokLine)
+		.Ok(.Leaf(scalar))
+	}
+
+	fun TraverseHeaderPrefix(var self, path: List[String], lineNum: I64) -> I64 ! String {
+		var curTid = 0
+		var i = 0
+		for i < path.Len() - 1 {
+			let seg = path[i]
+			var curTbl = self.tables[curTid]
+			match curTbl.entries.Get(seg) {
+				.None => {
+					let childTid = self.NewTable(.ImplicitHeader)
+					curTbl = self.tables[curTid]
+					curTbl.entries.Set(seg, .Tbl(childTid))
+					self.tables.Set(curTid, curTbl)
+					curTid = childTid
+				}
+				.Some(existing) => {
+					match existing {
+						.Tbl(childTid) => {
+							let childTbl = self.tables[childTid]
+							match childTbl.state {
+								.InlineSealed => {
+									return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
+								}
+								_ => {
+									curTid = childTid
+								}
+							}
+						}
+						.ArrOfTbls(tids) => {
+							curTid = tids[tids.Len() - 1]
+						}
+						_ => {
+							return .Err(FormatLineErr(lineNum, "cannot define subtable under non-table key '" + seg + "'"))
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		.Ok(curTid)
+	}
+
+	fun OpenTableHeader(var self, path: List[String], lineNum: I64) -> I64 ! String {
+		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
+		let target = path[path.Len() - 1]
+		var parentTbl = self.tables[parentTid]
+		match parentTbl.entries.Get(target) {
+			.None => {
+				let newTid = self.NewTable(.ExplicitHeader)
+				parentTbl = self.tables[parentTid]
+				parentTbl.entries.Set(target, .Tbl(newTid))
+				self.tables.Set(parentTid, parentTbl)
+				.Ok(newTid)
+			}
+			.Some(existing) => {
+				match existing {
+					.Tbl(childTid) => {
+						var childTbl = self.tables[childTid]
+						match childTbl.state {
+							.ImplicitHeader => {
+								childTbl.state = .ExplicitHeader
+								self.tables.Set(childTid, childTbl)
+								.Ok(childTid)
+							}
+							_ => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path, ".") + "'"))
+						}
+					}
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path, ".") + "' as a table"))
+				}
+			}
+		}
+	}
+
+	fun OpenArrayOfTablesHeader(var self, path: List[String], lineNum: I64) -> I64 ! String {
+		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
+		let target = path[path.Len() - 1]
+		var parentTbl = self.tables[parentTid]
+		match parentTbl.entries.Get(target) {
+			.None => {
+				let elemTid = self.NewTable(.ExplicitHeader)
+				let tids: List[I64] = [elemTid]
+				parentTbl = self.tables[parentTid]
+				parentTbl.entries.Set(target, .ArrOfTbls(tids))
+				self.tables.Set(parentTid, parentTbl)
+				.Ok(elemTid)
+			}
+			.Some(existing) => {
+				match existing {
+					.ArrOfTbls(tids) => {
+						let elemTid = self.NewTable(.ExplicitHeader)
+						tids.Push(elemTid)
+						parentTbl = self.tables[parentTid]
+						parentTbl.entries.Set(target, .ArrOfTbls(tids))
+						self.tables.Set(parentTid, parentTbl)
+						.Ok(elemTid)
+					}
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path, ".") + "' as an array of tables"))
+				}
+			}
+		}
+	}
+
+	fun InsertDottedKey(var self, baseTid: I64, scopeId: I64, path: List[String], val: BuildVal, lineNum: I64) -> Bool ! String {
+		var curTid = baseTid
+		var i = 0
+		for i < path.Len() - 1 {
+			let seg = path[i]
+			var curTbl = self.tables[curTid]
+			match curTbl.entries.Get(seg) {
+				.None => {
+					let childTid = self.NewTable(.DottedOpen(scopeId))
+					curTbl = self.tables[curTid]
+					curTbl.entries.Set(seg, .Tbl(childTid))
+					self.tables.Set(curTid, curTbl)
+					curTid = childTid
+				}
+				.Some(existing) => {
+					match existing {
+						.Tbl(childTid) => {
+							var childTbl = self.tables[childTid]
+							match childTbl.state {
+								.DottedOpen(owner) => {
+									if owner != scopeId {
+										return .Err(FormatLineErr(lineNum, "cannot modify previously defined dotted table '" + seg + "'"))
+									}
+									curTid = childTid
+								}
+								.ImplicitHeader => {
+									childTbl.state = .DottedOpen(scopeId)
+									self.tables.Set(childTid, childTbl)
+									curTid = childTid
+								}
+								.ExplicitHeader => {
+									return .Err(FormatLineErr(lineNum, "cannot add keys via dotted path to explicitly defined table '" + seg + "'"))
+								}
+								.InlineSealed => {
+									return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
+								}
+							}
+						}
+						_ => {
+							return .Err(FormatLineErr(lineNum, "cannot index into non-table key '" + seg + "'"))
+						}
+					}
+				}
+			}
+			i += 1
+		}
+
+		let leafKey = path[path.Len() - 1]
+		var targetTbl = self.tables[curTid]
+		if targetTbl.entries.Has(leafKey) {
+			return .Err(FormatLineErr(lineNum, "duplicate key '" + leafKey + "'"))
+		}
+		targetTbl.entries.Set(leafKey, val)
+		self.tables.Set(curTid, targetTbl)
+		.Ok(true)
+	}
+
+	fun MaterializeVal(self, bv: BuildVal) -> Value {
+		match bv {
+			.Leaf(v) => v
+			.StaticArr(items) => {
+				let out: List[Value] = []
+				for item in items {
+					out.Push(self.MaterializeVal(item))
+				}
+				.Array(out)
+			}
+			.Tbl(tid) => .Table(self.MaterializeTable(tid))
+			.ArrOfTbls(tids) => {
+				let out: List[Value] = []
+				for tid in tids {
+					out.Push(.Table(self.MaterializeTable(tid)))
+				}
+				.Array(out)
+			}
+		}
+	}
+
+	fun MaterializeTable(self, tid: I64) -> Map[String, Value] {
+		let srcTbl = self.tables[tid]
+		let out: Map[String, Value] = [:]
+		let ks = srcTbl.entries.Keys()
+		for k in ks {
+			if let .Some(bv) = srcTbl.entries.Get(k) {
+				out.Set(k, self.MaterializeVal(bv))
+			}
+		}
+		out
+	}
+
+	fun ParseDocument(var self) -> Map[String, Value] ! String {
+		var currentTid = 0
+		var currentScopeId = 0
+		for self.pos < self.src.Len() {
+			_ = try self.SkipWsCommentsAndNewlines()
+			if self.pos >= self.src.Len() { break }
+
+			let stmtLine = self.line
+			if self.src.ByteAt(self.pos) == b'[' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'[' {
+					self.pos += 2
+					let path = try self.ParseDottedKey()
+					self.SkipWs()
+					if self.pos + 1 >= self.src.Len() || self.src.ByteAt(self.pos) != b']' || self.src.ByteAt(self.pos + 1) != b']' {
+						return .Err(FormatLineErr(self.line, "expected closing ']]' for array of tables header"))
+					}
+					self.pos += 2
+					_ = try self.ExpectEndOfStatement()
+					currentTid = try self.OpenArrayOfTablesHeader(path, stmtLine)
+					currentScopeId = self.AllocScopeId()
+				} else {
+					self.pos += 1
+					let path = try self.ParseDottedKey()
+					self.SkipWs()
+					if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b']' {
+						return .Err(FormatLineErr(self.line, "expected closing ']' for table header"))
+					}
+					self.pos += 1
+					_ = try self.ExpectEndOfStatement()
+					currentTid = try self.OpenTableHeader(path, stmtLine)
+					currentScopeId = self.AllocScopeId()
+				}
+			} else {
+				let keyPath = try self.ParseDottedKey()
+				self.SkipWs()
+				if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'=' {
+					return .Err(FormatLineErr(self.line, "expected '=' after key"))
+				}
+				self.pos += 1
+				let val = try self.ParseValue(0)
+				_ = try self.ExpectEndOfStatement()
+				_ = try self.InsertDottedKey(currentTid, currentScopeId, keyPath, val, stmtLine)
+			}
+		}
+		.Ok(self.MaterializeTable(0))
+	}
+}
+
+/// Parses a TOML v1.0 document string into its root `Map[String, Value]` table.
+pub fun ParseTable(src: String) -> Map[String, Value] ! String {
+	if !src.IsValidUtf8() { return .Err("toml: line 1: input is not valid UTF-8") }
+	var p = Parser.New(src)
+	p.ParseDocument()
+}
+
+/// Parses a TOML v1.0 document string into a `Value.Table` AST node.
+pub fun Parse(src: String) -> Value ! String {
+	let tbl = try ParseTable(src)
+	.Ok(.Table(tbl))
+}
+
+fun ParsePathSegments(dottedPath: String) -> ?List[String] {
+	let segs: List[String] = []
+	if dottedPath.Len() == 0 { return .Some(segs) }
+	var p = Parser.New(dottedPath)
+	for p.pos < dottedPath.Len() {
+		p.SkipWs()
+		if p.pos >= dottedPath.Len() { return .None }
+		let b = dottedPath.ByteAt(p.pos)
+		if b == b'"' {
+			match p.ParseBasicString() {
+				.Ok(s) => segs.Push(s)
+				.Err(_) => return .None
+			}
+		} else if b == b'\'' {
+			match p.ParseLiteralString() {
+				.Ok(s) => segs.Push(s)
+				.Err(_) => return .None
+			}
+		} else {
+			let start = p.pos
+			for p.pos < dottedPath.Len() && dottedPath.ByteAt(p.pos) != b'.' {
+				p.pos += 1
+			}
+			let raw = dottedPath.Slice(start, p.pos).TrimRight()
+			if raw.Len() == 0 { return .None }
+			segs.Push(raw)
+		}
+		p.SkipWs()
+		if p.pos < dottedPath.Len() {
+			if dottedPath.ByteAt(p.pos) != b'.' { return .None }
+			p.pos += 1
+			if p.pos >= dottedPath.Len() { return .None }
+		}
+	}
+	.Some(segs)
+}
+
+fun ParseArrayIndex(seg: String) -> ?I64 {
+	if seg.Len() == 0 { return .None }
+	if seg.Len() > 1 && seg.ByteAt(0) == b'0' { return .None }
+	var i = 0
+	for i < seg.Len() {
+		if !IsAsciiDigit(seg.ByteAt(i)) { return .None }
+		i += 1
+	}
+	I64.Parse(seg)
+}
+
+def Value {
+	/// Returns the TOML type name (`"string"`, `"integer"`, `"float"`, `"boolean"`, `"datetime"`, `"array"`, or `"table"`).
+	pub fun TypeName(self) -> String {
+		match self {
+			.Str(_) => "string"
+			.Int(_) => "integer"
+			.Float(_) => "float"
+			.Bool(_) => "boolean"
+			.Datetime(_) => "datetime"
+			.Array(_) => "array"
+			.Table(_) => "table"
+		}
+	}
+
+	/// Deep structural equality check between two TOML `Value` trees (treats `NaN == NaN` as `true`).
+
+	pub fun Equals(self, other: Value) -> Bool {
+		match self {
+			.Str(a) => {
+				match other {
+					.Str(b) => a == b
+					_ => false
+				}
+			}
+			.Int(a) => {
+				match other {
+					.Int(b) => a == b
+					_ => false
+				}
+			}
+			.Float(a) => {
+				match other {
+					.Float(b) => {
+						if a != a && b != b { return true }
+						a == b
+					}
+					_ => false
+				}
+			}
+			.Bool(a) => {
+				match other {
+					.Bool(b) => a == b
+					_ => false
+				}
+			}
+			.Datetime(a) => {
+				match other {
+					.Datetime(b) => a == b
+					_ => false
+				}
+			}
+			.Array(a) => {
+				match other {
+					.Array(b) => {
+						if a.Len() != b.Len() { return false }
+						var i = 0
+						for i < a.Len() {
+							if !a[i].Equals(b[i]) { return false }
+							i += 1
+						}
+						true
+					}
+					_ => false
+				}
+			}
+			.Table(a) => {
+				match other {
+					.Table(b) => {
+						if a.Len() != b.Len() { return false }
+						let ks = a.Keys()
+						for k in ks {
+							match a.Get(k) {
+								.None => return false
+								.Some(av) => {
+									match b.Get(k) {
+										.None => return false
+										.Some(bv) => {
+											if !av.Equals(bv) { return false }
+										}
+									}
+								}
+							}
+						}
+						true
+					}
+					_ => false
+				}
+			}
+		}
+	}
+
+	/// Looks up an exact single key `key` directly on a `Value.Table` (without splitting on `.`).
+
+	pub fun Get(self, key: String) -> ?Value {
+		match self {
+			.Table(m) => m.Get(key)
+			_ => .None
+		}
+	}
+
+	/// Returns `true` if `self` is a `Value.Table` containing exact key `key`.
+
+	pub fun Has(self, key: String) -> Bool {
+		match self {
+			.Table(m) => m.Has(key)
+			_ => false
+		}
+	}
+
+	/// Looks up a value by dotted path (supports quoted key segments such as `site."google.com"` and array indices such as `generators.0.name`).
+
+	pub fun GetPath(self, dottedPath: String) -> ?Value {
+		if dottedPath == "" { return self.Get("") }
+		let segs = match ParsePathSegments(dottedPath) {
+			.Some(s) => s
+			.None => return .None
+		}
+		var cur = self
+		for seg in segs {
+			match cur {
+				.Table(m) => {
+					match m.Get(seg) {
+						.Some(nextVal) => {
+							cur = nextVal
+						}
+						.None => {
+							return .None
+						}
+					}
+				}
+				.Array(items) => {
+					match ParseArrayIndex(seg) {
+						.Some(idx) => {
+							if idx < 0 || idx >= items.Len() { return .None }
+							cur = items[idx]
+						}
+						.None => return .None
+					}
+				}
+				_ => return .None
+			}
+		}
+		.Some(cur)
+	}
+
+	/// Returns `true` if `dottedPath` resolves to a value inside `self`.
+
+	pub fun HasPath(self, dottedPath: String) -> Bool {
+		match self.GetPath(dottedPath) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Extracts `String` if `self` is `Value.Str`.
+
+	pub fun AsString(self) -> ?String {
+		match self {
+			.Str(s) => .Some(s)
+			_ => .None
+		}
+	}
+
+	/// Extracts `String` if `self` is `Value.Str`, or `fallback` otherwise.
+
+	pub fun AsStringOr(self, fallback: String) -> String {
+		match self {
+			.Str(s) => s
+			_ => fallback
+		}
+	}
+
+	/// Extracts `I64` if `self` is `Value.Int`.
+
+	pub fun AsInt(self) -> ?I64 {
+		match self {
+			.Int(n) => .Some(n)
+			_ => .None
+		}
+	}
+
+	/// Extracts `I64` if `self` is `Value.Int`, or `fallback` otherwise.
+
+	pub fun AsIntOr(self, fallback: I64) -> I64 {
+		match self {
+			.Int(n) => n
+			_ => fallback
+		}
+	}
+
+	/// Extracts `F64` if `self` is `Value.Float`.
+
+	pub fun AsFloat(self) -> ?F64 {
+		match self {
+			.Float(f) => .Some(f)
+			_ => .None
+		}
+	}
+
+	/// Extracts `F64` if `self` is `Value.Float`, or `fallback` otherwise.
+
+	pub fun AsFloatOr(self, fallback: F64) -> F64 {
+		match self {
+			.Float(f) => f
+			_ => fallback
+		}
+	}
+
+	/// Extracts `Bool` if `self` is `Value.Bool`.
+
+	pub fun AsBool(self) -> ?Bool {
+		match self {
+			.Bool(b) => .Some(b)
+			_ => .None
+		}
+	}
+
+	/// Extracts `Bool` if `self` is `Value.Bool`, or `fallback` otherwise.
+
+	pub fun AsBoolOr(self, fallback: Bool) -> Bool {
+		match self {
+			.Bool(b) => b
+			_ => fallback
+		}
+	}
+
+	/// Extracts the RFC 3339 / ISO 8601 string if `self` is `Value.Datetime`.
+
+	pub fun AsDatetime(self) -> ?String {
+		match self {
+			.Datetime(dt) => .Some(dt)
+			_ => .None
+		}
+	}
+
+	/// Extracts the RFC 3339 / ISO 8601 string if `self` is `Value.Datetime`, or `fallback` otherwise.
+
+	pub fun AsDatetimeOr(self, fallback: String) -> String {
+		match self {
+			.Datetime(dt) => dt
+			_ => fallback
+		}
+	}
+
+	/// Extracts `List[Value]` if `self` is `Value.Array`.
+
+	pub fun AsArray(self) -> ?List[Value] {
+		match self {
+			.Array(xs) => .Some(xs)
+			_ => .None
+		}
+	}
+
+	/// Extracts `Map[String, Value]` if `self` is `Value.Table`.
+
+	pub fun AsTable(self) -> ?Map[String, Value] {
+		match self {
+			.Table(m) => .Some(m)
+			_ => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `String` value if it is `Value.Str`.
+
+	pub fun GetString(self, dottedPath: String) -> ?String {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsString()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `String` value, or `fallback` if absent or not a string.
+
+	pub fun GetStringOr(self, dottedPath: String, fallback: String) -> String {
+		match self.GetString(dottedPath) {
+			.Some(s) => s
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `I64` value if it is `Value.Int`.
+
+	pub fun GetInt(self, dottedPath: String) -> ?I64 {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsInt()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `I64` value, or `fallback` if absent or not an integer.
+
+	pub fun GetIntOr(self, dottedPath: String, fallback: I64) -> I64 {
+		match self.GetInt(dottedPath) {
+			.Some(n) => n
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `F64` value if it is `Value.Float`.
+
+	pub fun GetFloat(self, dottedPath: String) -> ?F64 {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsFloat()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `F64` value, or `fallback` if absent or not a float.
+
+	pub fun GetFloatOr(self, dottedPath: String, fallback: F64) -> F64 {
+		match self.GetFloat(dottedPath) {
+			.Some(f) => f
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `Bool` value if it is `Value.Bool`.
+
+	pub fun GetBool(self, dottedPath: String) -> ?Bool {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsBool()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `Bool` value, or `fallback` if absent or not a boolean.
+
+	pub fun GetBoolOr(self, dottedPath: String, fallback: Bool) -> Bool {
+		match self.GetBool(dottedPath) {
+			.Some(b) => b
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its datetime literal if it is `Value.Datetime`.
+
+	pub fun GetDatetime(self, dottedPath: String) -> ?String {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsDatetime()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its datetime literal, or `fallback` if absent or not a datetime.
+
+	pub fun GetDatetimeOr(self, dottedPath: String, fallback: String) -> String {
+		match self.GetDatetime(dottedPath) {
+			.Some(dt) => dt
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `List[Value]` if it is `Value.Array`.
+
+	pub fun GetArray(self, dottedPath: String) -> ?List[Value] {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsArray()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `Map[String, Value]` if it is `Value.Table`.
+
+	pub fun GetTable(self, dottedPath: String) -> ?Map[String, Value] {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsTable()
+			.None => .None
+		}
+	}
+
+	/// Deterministically serializes this `Value.Table` document into TOML v1.0 text.
+
+	pub fun Format(self) -> String ! String {
+		Format(self)
+	}
+}
+
+// --- Deterministic TOML v1.0 Serializer ---
+
+fun IsValidBareKey(k: String) -> Bool {
+	if k.Len() == 0 { return false }
+	var i = 0
+	for i < k.Len() {
+		if !IsBareKeyChar(k.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+fun FormatBasicString(s: String) -> String ! String {
+	if !s.IsValidUtf8() { return .Err("toml: string contains invalid UTF-8") }
+	let hex = "0123456789ABCDEF"
+	let sb = StringBuilder.New()
+	sb.AppendByte(b'"')
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == 0x08 as U8 {
+			sb.Append("\\b")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == 0x0C as U8 {
+			sb.Append("\\f")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b < 0x20 as U8 || b == 0x7F as U8 {
+			let v = b as I64
+			sb.Append("\\u00")
+			sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+			sb.AppendByte(hex.ByteAt(v & 15))
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+	.Ok(sb.Build())
+}
+
+/// Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
+pub fun FormatKey(k: String) -> String ! String {
+	if IsValidBareKey(k) { return .Ok(k) }
+	FormatBasicString(k)
+}
+
+fun FormatKeyPath(path: List[String]) -> String ! String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < path.Len() {
+		if i > 0 {
+			sb.AppendByte(b'.')
+		}
+		let ek = try FormatKey(path[i])
+		sb.Append(ek)
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+fun FormatFloatLiteral(f: F64) -> String {
+	if f != f { return "nan" }
+	let posInf = 1.0 / 0.0
+	let negInf = -1.0 / 0.0
+	if f == posInf { return "inf" }
+	if f == negInf { return "-inf" }
+	let raw = f.ToString()
+	if raw == "inf" || raw == "+inf" { return "inf" }
+	if raw == "-inf" { return "-inf" }
+	if raw == "nan" || raw == "-nan" || raw == "+nan" { return "nan" }
+	if !raw.Contains(".") && !raw.Contains("e") && !raw.Contains("E") {
+		return raw + ".0"
+	}
+	raw
+}
+
+fun IsArrayOfTablesValue(v: Value) -> Bool {
+	match v {
+		.Array(items) => {
+			if items.Len() == 0 { return false }
+			for item in items {
+				match item {
+					.Table(_) => {}
+					_ => return false
+				}
+			}
+			true
+		}
+		_ => false
+	}
+}
+
+fun SortedKeys(m: Map[String, Value]) -> List[String] {
+	var ks = m.Keys()
+	ks.Sort()
+	ks
+}
+
+fun FormatInlineValue(v: Value) -> String ! String {
+	match v {
+		.Str(s) => FormatBasicString(s)
+		.Int(n) => .Ok(n.ToString())
+		.Float(f) => .Ok(FormatFloatLiteral(f))
+		.Bool(b) => .Ok(if b { "true" } else { "false" })
+		.Datetime(dt) => {
+			if !IsValidDatetime(dt) {
+				return .Err("toml: invalid datetime value '" + dt + "'")
+			}
+			.Ok(dt)
+		}
+		.Array(items) => {
+			let sb = StringBuilder.New()
+			sb.AppendByte(b'[')
+			var i = 0
+			for i < items.Len() {
+				if i > 0 {
+					sb.Append(", ")
+				}
+				let ev = try FormatInlineValue(items[i])
+				sb.Append(ev)
+				i += 1
+			}
+			sb.AppendByte(b']')
+			.Ok(sb.Build())
+		}
+		.Table(m) => {
+			let ks = SortedKeys(m)
+			if ks.Len() == 0 { return .Ok("{}") }
+			let sb = StringBuilder.New()
+			sb.Append("{ ")
+			var i = 0
+			for i < ks.Len() {
+				if i > 0 {
+					sb.Append(", ")
+				}
+				let k = ks[i]
+				let ek = try FormatKey(k)
+				sb.Append(ek)
+				sb.Append(" = ")
+				if let .Some(cv) = m.Get(k) {
+					let ev = try FormatInlineValue(cv)
+					sb.Append(ev)
+				}
+				i += 1
+			}
+			sb.Append(" }")
+			.Ok(sb.Build())
+		}
+	}
+}
+
+fun AppendChildPath(prefix: List[String], key: String) -> List[String] {
+	let next: List[String] = []
+	for seg in prefix {
+		next.Push(seg)
+	}
+	next.Push(key)
+	next
+}
+
+fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[String], forceHeader: Bool, isArrayElem: Bool) -> Bool ! String {
+	let ks = SortedKeys(tbl)
+	let scalarKeys: List[String] = []
+	let subtableKeys: List[String] = []
+	let aotKeys: List[String] = []
+
+	for k in ks {
+		if let .Some(v) = tbl.Get(k) {
+			match v {
+				.Table(_) => subtableKeys.Push(k)
+				_ => {
+					if IsArrayOfTablesValue(v) {
+						aotKeys.Push(k)
+					} else {
+						scalarKeys.Push(k)
+					}
+				}
+			}
+		}
+	}
+
+	let needHeader = prefix.Len() > 0 && (forceHeader || scalarKeys.Len() > 0 || tbl.Len() == 0)
+	if needHeader {
+		if sb.Len() > 0 {
+			sb.AppendByte(b'\n')
+		}
+		let hdr = try FormatKeyPath(prefix)
+		if isArrayElem {
+			sb.Append("[[")
+			sb.Append(hdr)
+			sb.Append("]]\n")
+		} else {
+			sb.Append("[")
+			sb.Append(hdr)
+			sb.Append("]\n")
+		}
+	}
+
+	for k in scalarKeys {
+		if let .Some(v) = tbl.Get(k) {
+			let ek = try FormatKey(k)
+			let ev = try FormatInlineValue(v)
+			sb.Append(ek)
+			sb.Append(" = ")
+			sb.Append(ev)
+			sb.AppendByte(b'\n')
+		}
+	}
+
+	for k in subtableKeys {
+		if let .Some(v) = tbl.Get(k) {
+			if let .Table(subTbl) = v {
+				let childPath = AppendChildPath(prefix, k)
+				_ = try EmitTableSections(sb, subTbl, childPath, false, false)
+			}
+		}
+	}
+
+	for k in aotKeys {
+		if let .Some(v) = tbl.Get(k) {
+			if let .Array(items) = v {
+				let childPath = AppendChildPath(prefix, k)
+				for item in items {
+					if let .Table(elemTbl) = item {
+						_ = try EmitTableSections(sb, elemTbl, childPath, true, true)
+					}
+				}
+			}
+		}
+	}
+
+	.Ok(true)
+}
+
+/// Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
+pub fun FormatTable(tbl: Map[String, Value]) -> String ! String {
+	let sb = StringBuilder.New()
+	let rootPrefix: List[String] = []
+	_ = try EmitTableSections(sb, tbl, rootPrefix, false, false)
+	.Ok(sb.Build())
+}
+
+/// Deterministically serializes a root `Value.Table` document into TOML v1.0 text (sorted scalar keys first, then `[subtables]` and `[[array_of_tables]]`).
+pub fun Format(val: Value) -> String ! String {
+	match val {
+		.Table(tbl) => FormatTable(tbl)
+		_ => .Err("toml: top-level value to Format must be Value.Table")
+	}
+}

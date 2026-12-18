@@ -1,0 +1,485 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun MustParse(t: ^testing.Test, src: String) -> Value {
+	match Parse(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected Parse error: " + e)
+			.Table([:])
+		}
+	}
+}
+
+fun ExpectParseErrLine(t: ^testing.Test, src: String, expectedLine: I64, label: String) {
+	match Parse(src) {
+		.Ok(_) => t.Fail("expected Parse error for " + label)
+		.Err(e) => {
+			let needle = "line " + expectedLine.ToString() + ":"
+			t.Assert(e.Contains(needle), label + ": expected '" + needle + "' in error '" + e + "'")
+		}
+	}
+}
+
+@Test
+fun TestParseRealLinManifestAndQueries(t: ^testing.Test) {
+	let manifest = """
+		# Real-world lin.toml manifest with target dependencies and [[generators]]
+		[package]
+		name = "godot_game"
+		version = "0.1.0"
+		entry = "src"
+		description = "Godot 4 GDExtension game in Lin."
+		description_zh = "基于 Lin 编写的 Godot 4 游戏示例。"
+		license = "Apache-2.0"
+		targets = ["x86_64-windows", "x86_64-linux", "aarch64-macos"]
+		shared = true
+		unsafe = false
+
+		[dependencies]
+		"lin-community/url" = "0.1.0"
+		bob_log = { pkg = "bob/log", version = "^2.0.0" }
+
+		[target.windows.dependencies]
+		winapi = "./vendor/winapi"
+
+		[target.'unix'.dependencies]
+		posix = "./vendor/posix"
+
+		[target.x86_64-linux.deps]
+		uring = "./vendor/uring"
+
+		[[generators]]
+		name = "godot-bindings"
+		phase = "pre"
+		entry = "tools/bindgen"
+		inputs = ["extension_api.json", "tools/bindgen/main.lin",]
+		output = ".lin/gen/godot"
+
+		[[generators]]
+		name = "godot-class"
+		entry = "tools/class_gen"
+		"""
+	let doc = MustParse(t, manifest)
+	t.Equal(doc.TypeName(), "table")
+	t.Assert(doc.Has("package"))
+	t.Assert(doc.HasPath("package.name"))
+	t.Assert(!doc.HasPath("package.missing"))
+
+	t.Equal(doc.GetStringOr("package.name", ""), "godot_game")
+	t.Equal(doc.GetStringOr("package.version", ""), "0.1.0")
+	t.Equal(doc.GetStringOr("package.description_zh", ""), "基于 Lin 编写的 Godot 4 游戏示例。")
+	t.Equal(doc.GetBoolOr("package.shared", false), true)
+	t.Equal(doc.GetBoolOr("package.unsafe", true), false)
+	t.Equal(doc.GetStringOr("package.missing", "fallback"), "fallback")
+
+	t.Equal(doc.GetStringOr("dependencies.\"lin-community/url\"", ""), "0.1.0")
+	t.Equal(doc.GetStringOr("dependencies.bob_log.pkg", ""), "bob/log")
+	t.Equal(doc.GetStringOr("dependencies.bob_log.version", ""), "^2.0.0")
+	t.Equal(doc.GetStringOr("target.windows.dependencies.winapi", ""), "./vendor/winapi")
+	t.Equal(doc.GetStringOr("target.'unix'.dependencies.posix", ""), "./vendor/posix")
+	t.Equal(doc.GetStringOr("target.x86_64-linux.deps.uring", ""), "./vendor/uring")
+
+	// Array path indexing & GetArray
+	t.Equal(doc.GetStringOr("generators.0.name", ""), "godot-bindings")
+	t.Equal(doc.GetStringOr("generators.0.inputs.1", ""), "tools/bindgen/main.lin")
+	t.Equal(doc.GetStringOr("generators.1.name", ""), "godot-class")
+	t.Equal(doc.GetStringOr("generators.1.entry", ""), "tools/class_gen")
+
+	let gens: List[Value] = match doc.GetArray("generators") {
+		.Some(xs) => xs
+		.None => {
+			t.Fail("expected generators array")
+			[]
+		}
+	}
+	t.Equal(gens.Len(), 2)
+
+	// Round-trip Format -> Parse
+	let formatted = match Format(doc) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	let reparsed = MustParse(t, formatted)
+	t.Assert(reparsed.Equals(doc), "Format -> Parse should round-trip real lin.toml identically")
+}
+
+@Test
+fun TestAllStringTypesAndBom(t: ^testing.Test) {
+	// Include UTF-8 BOM at byte 0
+	let bom = "﻿"
+	let src = bom + "basic = \"line1\\nline2\\t\\\"quoted\\\"\\\\slash\\b\\f\\r\\u03B1\\U0001F680\"\n" + "ml_basic = \"\"\"\nRoses are red\r\nViolets are blue\"\"\"\n" + "ml_cont = \"\"\"\nThe quick brown \\\n\n  \t fox jumps over \\\r\n    the lazy dog.\"\"\"\n" + "ml_quotes = \"\"\"Here are two quotes: \"\" and trailing: \"\"\"\"\"  # 5 closing quotes -> 2 trailing quotes\n" + "ml_empty = \"\"\"\"\"\"\n" + "lit = 'C:\\Users\\nodejs\\templates\\t\\n'\n" + "ml_lit = '''\nFirst line\\\n  still literal\\n'''\n" + "ml_lit_quotes = '''quote: '''''\n"
+
+	let doc = MustParse(t, src)
+	t.Equal(doc.GetStringOr("basic", ""), "line1\nline2\t\"quoted\"\\slash\x08\x0C\rα🚀")
+	t.Equal(doc.GetStringOr("ml_basic", ""), "Roses are red\nViolets are blue")
+	t.Equal(doc.GetStringOr("ml_cont", ""), "The quick brown fox jumps over the lazy dog.")
+	t.Equal(doc.GetStringOr("ml_quotes", ""), "Here are two quotes: \"\" and trailing: \"\"")
+	t.Equal(doc.GetStringOr("ml_empty", "nonempty"), "")
+	t.Equal(doc.GetStringOr("lit", ""), "C:\\Users\\nodejs\\templates\\t\\n")
+	t.Equal(doc.GetStringOr("ml_lit", ""), "First line\\\n  still literal\\n")
+	t.Equal(doc.GetStringOr("ml_lit_quotes", ""), "quote: ''")
+}
+
+@Test
+fun TestKeysBareQuotedAndDotted(t: ^testing.Test) {
+	let src = """
+		key = "v1"
+		bare_key = "v2"
+		bare-key = "v3"
+		1234 = "numeric-bare"
+		true = "bool-bare"
+		"" = "empty-basic"
+		[sub]
+		'' = "empty-literal"
+		site."google.com" = true
+		a . b . 'c.d' = 42
+		3.14159 = "pi"
+		"""
+	let doc = MustParse(t, src)
+	t.Equal(doc.GetStringOr("key", ""), "v1")
+	t.Equal(doc.GetStringOr("bare_key", ""), "v2")
+	t.Equal(doc.GetStringOr("bare-key", ""), "v3")
+	t.Equal(doc.GetStringOr("1234", ""), "numeric-bare")
+	t.Equal(doc.GetStringOr("true", ""), "bool-bare")
+	t.Equal(doc.GetStringOr("", ""), "empty-basic")
+	t.Equal(doc.GetStringOr("sub.''", ""), "empty-literal")
+	t.Equal(doc.GetBoolOr("sub.site.\"google.com\"", false), true)
+	t.Equal(doc.GetIntOr("sub.a.b.'c.d'", 0), 42)
+	t.Equal(doc.GetStringOr("sub.3.14159", ""), "pi")
+}
+
+@Test
+fun TestNumbersBooleansAndDatetimes(t: ^testing.Test) {
+	let src = """
+		int_plus = +99
+		int_zero = 0
+		int_neg_zero = -0
+		int_neg = -17
+		int_sep = 1_000_000
+		int_max = 9223372036854775807
+		int_min = -9223372036854775808
+		hex_val = 0xdead_beef
+		hex_max = 0x7fff_ffff_ffff_ffff
+		oct_val = 0o755
+		oct_lead = 0o01234567
+		bin_val = 0b1101_0110
+
+		flt_pi = 3.14
+		flt_neg = -0.01
+		flt_exp1 = 5e+22
+		flt_exp2 = 1e06
+		flt_exp3 = -2E-2
+		flt_planck = 6.626e-34
+		flt_sep = 224_617.445_991_228
+		flt_inf = inf
+		flt_pinf = +inf
+		flt_ninf = -inf
+		flt_nan = nan
+		flt_pnan = +nan
+		flt_nnan = -nan
+
+		b_true = true
+		b_false = false
+
+		dt_odt1 = 1979-05-27T07:32:00Z
+		dt_odt2 = 1979-05-27T00:32:00.999999-07:00
+		dt_odt3 = 1979-05-27 07:32:00Z
+		dt_ldt1 = 1979-05-27T07:32:00
+		dt_ldt2 = 1979-05-27 07:32:00.5
+		dt_ld = 2024-02-29
+		dt_lt = 07:32:00.999999
+		"""
+	let doc = MustParse(t, src)
+	t.Equal(doc.GetIntOr("int_plus", 0), 99)
+	t.Equal(doc.GetIntOr("int_zero", 1), 0)
+	t.Equal(doc.GetIntOr("int_neg_zero", 1), 0)
+	t.Equal(doc.GetIntOr("int_neg", 0), -17)
+	t.Equal(doc.GetIntOr("int_sep", 0), 1000000)
+	t.Equal(doc.GetIntOr("int_max", 0), 9223372036854775807)
+	t.Equal(doc.GetIntOr("int_min", 0), -9223372036854775807 - 1)
+	t.Equal(doc.GetIntOr("hex_val", 0), 3735928559)
+	t.Equal(doc.GetIntOr("hex_max", 0), 9223372036854775807)
+	t.Equal(doc.GetIntOr("oct_val", 0), 493)
+	t.Equal(doc.GetIntOr("oct_lead", 0), 342391)
+	t.Equal(doc.GetIntOr("bin_val", 0), 214)
+
+	let pi = doc.GetFloatOr("flt_pi", 0.0)
+	t.Assert(pi > 3.139999 && pi < 3.140001, "pi value")
+	let negF = doc.GetFloatOr("flt_neg", 0.0)
+	t.Assert(negF < -0.00999 && negF > -0.01001, "neg float")
+	t.Equal(doc.GetFloatOr("flt_exp2", 0.0), 1000000.0)
+	let planck = doc.GetFloatOr("flt_planck", 0.0)
+	t.Assert(planck > 6.625e-34 && planck < 6.627e-34, "planck float")
+
+	let pinf = doc.GetFloatOr("flt_pinf", 0.0)
+	let ninf = doc.GetFloatOr("flt_ninf", 0.0)
+	let nanV = doc.GetFloatOr("flt_nan", 0.0)
+	let nnanV = doc.GetFloatOr("flt_nnan", 0.0)
+	t.Assert(pinf > 1.0e308, "+inf")
+	t.Assert(ninf < -1.0e308, "-inf")
+	t.Assert(nanV != nanV, "nan")
+	t.Assert(nnanV != nnanV, "-nan")
+
+	t.Equal(doc.GetBoolOr("b_true", false), true)
+	t.Equal(doc.GetBoolOr("b_false", true), false)
+
+	t.Equal(doc.GetDatetimeOr("dt_odt1", ""), "1979-05-27T07:32:00Z")
+	t.Equal(doc.GetDatetimeOr("dt_odt2", ""), "1979-05-27T00:32:00.999999-07:00")
+	t.Equal(doc.GetDatetimeOr("dt_odt3", ""), "1979-05-27 07:32:00Z")
+	t.Equal(doc.GetDatetimeOr("dt_ldt1", ""), "1979-05-27T07:32:00")
+	t.Equal(doc.GetDatetimeOr("dt_ldt2", ""), "1979-05-27 07:32:00.5")
+	t.Equal(doc.GetDatetimeOr("dt_ld", ""), "2024-02-29")
+	t.Equal(doc.GetDatetimeOr("dt_lt", ""), "07:32:00.999999")
+}
+
+@Test
+fun TestNestedTablesInlineTablesAndArraysOfTables(t: ^testing.Test) {
+	let src = """
+		mixed_arr = [
+			# comment before element
+			1,
+			"two", # inline comment
+			[3.0, 4.0,],
+			{ x = 10, y.z = "nested-inline" },
+		]
+		empty_inline = {}
+
+		# Super-table defined after nested sub-table
+		[x.y.z]
+		leaf = 99
+
+		[x]
+		root_x = 1
+		y.sibling = 2
+
+		[[products]]
+		name = "Hammer"
+		sku = 738594937
+
+		[products.physical]
+		color = "gray"
+		weight = 2.5
+
+		[[products.varieties]]
+		code = "H-1"
+
+		[[products.varieties]]
+		code = "H-2"
+
+		[[products]]
+
+		[[products]]
+		name = "Nail"
+		sku = 284758393
+
+		[products.physical]
+		color = "silver"
+
+		[[products.varieties]]
+		code = "N-1"
+		"""
+	let doc = MustParse(t, src)
+	t.Equal(doc.GetIntOr("mixed_arr.0", 0), 1)
+	t.Equal(doc.GetStringOr("mixed_arr.1", ""), "two")
+	t.Equal(doc.GetFloatOr("mixed_arr.2.1", 0.0), 4.0)
+	t.Equal(doc.GetIntOr("mixed_arr.3.x", 0), 10)
+	t.Equal(doc.GetStringOr("mixed_arr.3.y.z", ""), "nested-inline")
+
+	t.Equal(doc.GetIntOr("x.root_x", 0), 1)
+	t.Equal(doc.GetIntOr("x.y.sibling", 0), 2)
+	t.Equal(doc.GetIntOr("x.y.z.leaf", 0), 99)
+
+	t.Equal(doc.GetStringOr("products.0.name", ""), "Hammer")
+	t.Equal(doc.GetStringOr("products.0.physical.color", ""), "gray")
+	t.Equal(doc.GetStringOr("products.0.varieties.0.code", ""), "H-1")
+	t.Equal(doc.GetStringOr("products.0.varieties.1.code", ""), "H-2")
+
+	// Second [[products]] is an empty table
+	let secondTbl: Map[String, Value] = match doc.GetTable("products.1") {
+		.Some(m) => m
+		.None => {
+			t.Fail("expected products[1] table")
+			[:]
+		}
+	}
+	t.Equal(secondTbl.Len(), 0)
+
+	// Third [[products]] has its own independent physical subtable and varieties sub-array
+	t.Equal(doc.GetStringOr("products.2.name", ""), "Nail")
+	t.Equal(doc.GetStringOr("products.2.physical.color", ""), "silver")
+	t.Assert(!doc.HasPath("products.2.physical.weight"))
+	t.Equal(doc.GetStringOr("products.2.varieties.0.code", ""), "N-1")
+
+	// Full round-trip Format -> Parse on complex nested arrays of tables
+	let formatted = match doc.Format() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	let reparsed = MustParse(t, formatted)
+	t.Assert(reparsed.Equals(doc), "complex [[products]] with nested subtables and sub-arrays must round-trip")
+}
+
+@Test
+fun TestConflictsAndInvalidSyntaxWithLineNumbers(t: ^testing.Test) {
+	// Duplicate keys & table conflicts with exact line numbers
+	ExpectParseErrLine(t, "a = 1\nb = 2\na = 3\n", 3, "duplicate scalar key")
+	ExpectParseErrLine(t, "[tbl]\nx = 1\n[tbl]\ny = 2\n", 3, "duplicate [tbl] header")
+	ExpectParseErrLine(t, "a.b = 1\n[a]\nc = 2\n", 2, "table header after dotted key")
+	ExpectParseErrLine(t, "[a]\nb.c = 1\n[a.b]\nd = 2\n", 3, "subtable header after dotted subtable")
+	ExpectParseErrLine(t, "[a.b]\nz = 9\n[a]\nb.t = 1\n", 4, "dotted key extending explicit [a.b]")
+	ExpectParseErrLine(t, "inl = { a = 1 }\ninl.b = 2\n", 2, "dotted key extending inline table")
+	ExpectParseErrLine(t, "inl = { a = {} }\n[inl.a.sub]\nx = 1\n", 2, "header extending nested inline table")
+	ExpectParseErrLine(t, "arr = [{ x = 1 }]\n[[arr]]\nx = 2\n", 2, "[[arr]] extending static array")
+	ExpectParseErrLine(t, "[[aot]]\nx = 1\n[aot]\ny = 2\n", 3, "[aot] redefining [[aot]]")
+	ExpectParseErrLine(t, "[aot]\nx = 1\n[[aot]]\ny = 2\n", 3, "[[aot]] redefining [aot]")
+	ExpectParseErrLine(t, "[[parent.aot]]\nx = 1\n[parent]\naot.y = 2\n", 4, "dotted key indexing array of tables")
+
+	// Inline table restrictions in TOML v1.0
+	ExpectParseErrLine(t, "t = { a = 1, }\n", 1, "trailing comma in inline table")
+	ExpectParseErrLine(t, "t = {\na = 1\n}\n", 1, "newline inside inline table")
+	ExpectParseErrLine(t, "t = { a = { b = 1 }, a.c = 2 }\n", 1, "extending inline table inside same inline table")
+
+	// Invalid numbers, strings, keys, and datetimes
+	ExpectParseErrLine(t, "x = 01\n", 1, "leading zero decimal")
+	ExpectParseErrLine(t, "x = -01\n", 1, "negative leading zero decimal")
+	ExpectParseErrLine(t, "x = 1__0\n", 1, "double underscore integer")
+	ExpectParseErrLine(t, "x = 100_\n", 1, "trailing underscore integer")
+	ExpectParseErrLine(t, "x = +0x10\n", 1, "signed hex integer")
+	ExpectParseErrLine(t, "x = 0X10\n", 1, "uppercase 0X prefix")
+	ExpectParseErrLine(t, "x = 9223372036854775808\n", 1, "I64 overflow")
+	ExpectParseErrLine(t, "x = .5\n", 1, "missing leading digit before dot")
+	ExpectParseErrLine(t, "x = 5.\n", 1, "missing fractional digit after dot")
+	ExpectParseErrLine(t, "x = INF\n", 1, "uppercase INF")
+	ExpectParseErrLine(t, "\"\"\"k\"\"\" = 1\n", 1, "multiline string as key")
+	ExpectParseErrLine(t, "s = \"\\a\"\n", 1, "invalid \\a escape")
+	ExpectParseErrLine(t, "s = \"\\/\"\n", 1, "invalid \\/ escape in TOML")
+	ExpectParseErrLine(t, "s = \"\\uD800\"\n", 1, "UTF-16 surrogate escape")
+	ExpectParseErrLine(t, "a = 1 b = 2\n", 1, "multiple statements on one line")
+	ExpectParseErrLine(t, "d = 2021-02-29\n", 1, "non-leap Feb 29")
+	ExpectParseErrLine(t, "d = 24:00:00\n", 1, "hour 24 out of range")
+	ExpectParseErrLine(t, "d = 07:32:00.\n", 1, "trailing dot in fractional seconds")
+}
+
+@Test
+fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
+	let cleanSrc = """
+		z_last = true
+		a_first = "hello\\n\\"world\\"\\u0001"
+		whole_float = 3.0
+		sci_float = 6.626e-34
+		pos_inf = inf
+		neg_inf = -inf
+		not_num = nan
+		empty_arr = []
+		when = 1979-05-27T07:32:00Z
+
+		[zeta]
+		b = 2
+		a = 1
+
+		[alpha."beta.gamma"]
+		"" = "blank-key"
+
+		[empty_section]
+		"""
+	let doc = MustParse(t, cleanSrc)
+
+	let out1 = match Format(doc) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	// Root scalar keys must appear first in sorted order before [sections]
+	let idxFirst = out1.IndexOf("a_first = ")
+	let idxWhole = out1.IndexOf("whole_float = 3.0")
+	let idxLast = out1.IndexOf("z_last = true")
+	let idxAlpha = out1.IndexOf("[alpha.\"beta.gamma\"]")
+	let idxEmpty = out1.IndexOf("[empty_section]")
+	let idxZeta = out1.IndexOf("[zeta]")
+
+	t.Assert(idxFirst == 0, "a_first should be emitted first")
+	t.Assert(idxWhole > idxFirst && idxLast > idxWhole, "scalar keys should be sorted")
+	t.Assert(idxAlpha > idxLast && idxEmpty > idxAlpha && idxZeta > idxEmpty, "table sections should follow scalars in sorted order")
+
+	let doc2 = MustParse(t, out1)
+	t.Assert(doc2.Equals(doc), "Parse(Format(doc)) must equal doc")
+
+	let out2 = match Format(doc2) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(out2, out1)
+
+	// Non-table root and invalid datetime value must return .Err
+	if let .Ok(_) = Format(.Int(42)) {
+		t.Fail("Format on non-table root should fail")
+	}
+	let badTbl: Map[String, Value] = [:]
+	badTbl.Set("dt", .Datetime("not-a-date"))
+	if let .Ok(_) = Format(.Table(badTbl)) {
+		t.Fail("Format on invalid Datetime value should fail")
+	}
+}
+
+@Test
+fun TestEdgeCasesEofEmptyAndDirectAccessors(t: ^testing.Test) {
+	// Empty and comment-only documents
+	let emptyDoc = MustParse(t, "")
+	let emptyOut = match Format(emptyDoc) {
+		.Ok(s) => s
+		.Err(e) => e
+	}
+	t.Equal(emptyOut, "")
+	let commentOnly = MustParse(t, "   # only comment without newline")
+	t.Assert(commentOnly.Equals(emptyDoc))
+
+	// Statement at EOF without trailing newline + ParseTable / FormatTable
+	let tbl: Map[String, Value] = match ParseTable("answer = 42 # trailing comment at EOF") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e)
+			[:]
+		}
+	}
+	t.Equal(tbl.Len(), 1)
+	if let .Some(v) = tbl.Get("answer") {
+		t.Equal(v.TypeName(), "integer")
+		t.Equal(v.AsIntOr(0), 42)
+		t.Equal(v.AsStringOr("fallback"), "fallback")
+	} else {
+		t.Fail("expected 'answer' key")
+	}
+	let tblFormatted = match FormatTable(tbl) {
+		.Ok(s) => s
+		.Err(e) => e
+	}
+	t.Equal(tblFormatted, "answer = 42\n")
+
+	// Malformed headers, arrays, missing values, and bare carriage returns
+	ExpectParseErrLine(t, "[]\n", 1, "empty table header")
+	ExpectParseErrLine(t, "[[]]\n", 1, "empty array of tables header")
+	ExpectParseErrLine(t, "[ [a] ]\n", 1, "spaced double brackets")
+	ExpectParseErrLine(t, "[[a] ]\n", 1, "spaced closing double brackets")
+	ExpectParseErrLine(t, "[a]]\n", 1, "extra closing bracket on table")
+	ExpectParseErrLine(t, "[[a]]]\n", 1, "extra closing bracket on array of tables")
+	ExpectParseErrLine(t, "[a.]\n", 1, "trailing dot in header")
+	ExpectParseErrLine(t, "[.a]\n", 1, "leading dot in header")
+	ExpectParseErrLine(t, "arr = [, 1]\n", 1, "leading comma in array")
+	ExpectParseErrLine(t, "arr = [1, , 2]\n", 1, "double comma in array")
+	ExpectParseErrLine(t, "k = \nb = 1\n", 1, "missing value before newline")
+	ExpectParseErrLine(t, "a = 1\r", 1, "bare carriage return")
+}
