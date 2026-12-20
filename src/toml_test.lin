@@ -89,7 +89,6 @@ fun TestParseRealLinManifestAndQueries(t: ^testing.Test) {
 	t.Equal(doc.GetStringOr("generators.1.entry", ""), "tools/class_gen")
 
 	let gens: List[Value] = match doc.GetArray("generators") {
-
 		.Some(xs) => xs
 		.None => {
 			t.Fail("expected generators array")
@@ -396,7 +395,6 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	let doc = MustParse(t, cleanSrc)
 
 	let out1 = match Format(doc) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
@@ -420,7 +418,6 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	t.Assert(doc2.Equals(doc), "Parse(Format(doc)) must equal doc")
 
 	let out2 = match Format(doc2) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
@@ -588,7 +585,6 @@ fun BenchTomlParseAndFormat(b: ^testing.Bench) {
 	}
 
 	b.Run("parse_64_sections", (sb2) => {
-
 		sb2.SetBytes(src.Len())
 		sb2.Iter(() => {
 			match Parse(src) {
@@ -600,7 +596,6 @@ fun BenchTomlParseAndFormat(b: ^testing.Bench) {
 	})
 
 	b.Run("format_64_sections", (sb2) => {
-
 		sb2.SetBytes(src.Len())
 		sb2.Iter(() => {
 			match Format(parsed) {
