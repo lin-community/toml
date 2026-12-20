@@ -565,6 +565,32 @@ fun TestNestedArraysOfTablesMultilineTrimDatetimesUnderscoresAndDuplicateKeys(t:
 	ExpectParseErrLine(t, "[[arr]]\nx = 1\nx = 2\n", 3, "duplicate key in array-of-tables element")
 }
 
+@Test
+fun TestFloatSerializationCrossPlatformRoundTrip(t: ^testing.Test) {
+	let src = "min_sub = 5e-324\nmax_fin = 1.7976931348623157e308\nmax_neg = -1.7976931348623157e308\nlarge = 4.052184489818676e60\nneg_zero = -0.0\npi = 3.141592653589793\nfrac = 0.1\nratio = 6.626e-34\nexact_int = 42.0\n"
+	let doc = MustParse(t, src)
+	t.Assert(doc.GetFloatOr("max_fin", 0.0) > 1.79e308, "max finite float must parse as finite, not +Inf")
+	t.Assert(doc.GetFloatOr("max_neg", 0.0) < -1.79e308, "negative max finite float must parse as finite, not -Inf")
+	t.Assert(doc.GetFloatOr("min_sub", 0.0) > 0.0, "minimum subnormal float must parse as positive")
+	let out1 = match Format(doc) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	let doc2 = MustParse(t, out1)
+	t.Assert(doc2.Equals(doc), "float formatter/parser must round-trip extremes without precision loss")
+	let out2 = match Format(doc2) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(out2, out1, "float formatting must be deterministic and idempotent")
+}
+
 @Bench
 fun BenchTomlParseAndFormat(b: ^testing.Bench) {
 	let sb = StringBuilder.New()
