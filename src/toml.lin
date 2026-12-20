@@ -13,6 +13,12 @@ pub enum Value {
 	Table(Map[String, Value])
 }
 
+const MAX_NESTING_DEPTH: I64 = 128
+const UTF8_BOM_0: U8 = 0xEF as U8
+const UTF8_BOM_1: U8 = 0xBB as U8
+const UTF8_BOM_2: U8 = 0xBF as U8
+const UTF8_BOM_LEN: I64 = 3
+
 fun IsTomlWs(b: U8) -> Bool {
 	b == b' ' || b == b'\t'
 }
@@ -123,15 +129,15 @@ pub fun IsValidDatetime(tok: String) -> Bool {
 	false
 }
 
-fun ValidateDigitUnderscores(s: String, allowLeadingZero: Bool) -> Bool {
-	if s.Len() == 0 { return false }
-	let first = s.ByteAt(0)
-	let last = s.ByteAt(s.Len() - 1)
+fun ValidateDigitUnderscoreRange(s: String, start: I64, end: I64, allowLeadingZero: Bool) -> Bool {
+	if start >= end { return false }
+	let first = s.ByteAt(start)
+	let last = s.ByteAt(end - 1)
 	if !IsAsciiDigit(first) || !IsAsciiDigit(last) { return false }
-	if !allowLeadingZero && first == b'0' && s.Len() > 1 { return false }
+	if !allowLeadingZero && first == b'0' && end - start > 1 { return false }
 	var prevUnderscore = false
-	var i = 0
-	for i < s.Len() {
+	var i = start
+	for i < end {
 		let b = s.ByteAt(i)
 		if b == b'_' {
 			if prevUnderscore { return false }
@@ -144,6 +150,10 @@ fun ValidateDigitUnderscores(s: String, allowLeadingZero: Bool) -> Bool {
 		i += 1
 	}
 	true
+}
+
+fun ValidateDigitUnderscores(s: String, allowLeadingZero: Bool) -> Bool {
+	ValidateDigitUnderscoreRange(s, 0, s.Len(), allowLeadingZero)
 }
 
 fun FormatLineErr(lineNum: I64, msg: String) -> String {
@@ -197,36 +207,38 @@ fun ParseRadixInt(digits: String, base: I64, lineNum: I64) -> Value ! String {
 }
 
 fun ParseDecimalInt(tok: String, lineNum: I64) -> Value ! String {
-	var idx = 0
+	var start = 0
 	var neg = false
 	if tok.ByteAt(0) == b'+' {
-		idx = 1
+		start = 1
 	} else if tok.ByteAt(0) == b'-' {
 		neg = true
-		idx = 1
+		start = 1
 	}
-	let body = tok.Slice(idx, tok.Len())
-	if !ValidateDigitUnderscores(body, false) {
+	let end = tok.Len()
+	if !ValidateDigitUnderscoreRange(tok, start, end, false) {
 		return .Err(FormatLineErr(lineNum, "invalid integer literal '" + tok + "'"))
 	}
-	let sb = StringBuilder.New()
-	if neg {
-		sb.AppendByte(b'-')
-	}
-	var i = 0
-	for i < body.Len() {
-		let b = body.ByteAt(i)
+	let limit: U64 = if neg { 0x8000000000000000u64 } else { 0x7FFFFFFFFFFFFFFFu64 }
+	var acc: U64 = 0
+	var i = start
+	for i < end {
+		let b = tok.ByteAt(i)
 		if b != b'_' {
-			sb.AppendByte(b)
+			let d = (b - b'0') as U64
+			if acc > (limit - d) / 10u64 {
+				return .Err(FormatLineErr(lineNum, "integer literal overflows I64: '" + tok + "'"))
+			}
+			acc = acc * 10u64 + d
 		}
 		i += 1
 	}
-	let clean = sb.Build()
-	if clean == "-0" { return .Ok(.Int(0)) }
-	match I64.Parse(clean) {
-		.Some(v) => .Ok(.Int(v))
-		.None => .Err(FormatLineErr(lineNum, "integer literal overflows I64: '" + tok + "'"))
+	if !neg { return .Ok(.Int(acc as I64)) }
+	if acc == 0u64 { return .Ok(.Int(0)) }
+	if acc == 0x8000000000000000u64 {
+		return .Ok(.Int(0x8000000000000000u64 as I64))
 	}
+	.Ok(.Int(0 - acc as I64))
 }
 
 fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
@@ -238,15 +250,15 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 		neg = true
 		idx = 1
 	}
-	let rest = tok.Slice(idx, tok.Len())
-	if rest.Len() == 0 {
+	let tokLen = tok.Len()
+	if idx >= tokLen {
 		return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
 	}
 
 	var expPos: I64 = -1
-	var i = 0
-	for i < rest.Len() {
-		let b = rest.ByteAt(i)
+	var i = idx
+	for i < tokLen {
+		let b = tok.ByteAt(i)
 		if b == b'e' || b == b'E' {
 			if expPos >= 0 {
 				return .Err(FormatLineErr(lineNum, "multiple exponent markers in float '" + tok + "'"))
@@ -256,28 +268,29 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 		i += 1
 	}
 
-	let mantPart = if expPos >= 0 { rest.Slice(0, expPos) } else { rest }
+	let mantEnd = if expPos >= 0 { expPos } else { tokLen }
+	let mantStart = idx
 	var expVal: I64 = 0
 	if expPos >= 0 {
-		let rawExp = rest.Slice(expPos + 1, rest.Len())
-		if rawExp.Len() == 0 {
+		let expRawStart = expPos + 1
+		if expRawStart >= tokLen {
 			return .Err(FormatLineErr(lineNum, "missing exponent digits in float '" + tok + "'"))
 		}
-		var eIdx = 0
+		var eIdx = expRawStart
 		var expNeg = false
-		if rawExp.ByteAt(0) == b'+' {
-			eIdx = 1
-		} else if rawExp.ByteAt(0) == b'-' {
+		let firstExp = tok.ByteAt(eIdx)
+		if firstExp == b'+' {
+			eIdx += 1
+		} else if firstExp == b'-' {
 			expNeg = true
-			eIdx = 1
+			eIdx += 1
 		}
-		let expDigits = rawExp.Slice(eIdx, rawExp.Len())
-		if !ValidateDigitUnderscores(expDigits, true) {
+		if !ValidateDigitUnderscoreRange(tok, eIdx, tokLen, true) {
 			return .Err(FormatLineErr(lineNum, "invalid float exponent in '" + tok + "'"))
 		}
-		var ei = 0
-		for ei < expDigits.Len() {
-			let eb = expDigits.ByteAt(ei)
+		var ei = eIdx
+		for ei < tokLen {
+			let eb = tok.ByteAt(ei)
 			if eb != b'_' {
 				if expVal < 100000 {
 					expVal = expVal * 10 + (eb - b'0') as I64
@@ -291,9 +304,9 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 	}
 
 	var dotPos: I64 = -1
-	i = 0
-	for i < mantPart.Len() {
-		if mantPart.ByteAt(i) == b'.' {
+	i = mantStart
+	for i < mantEnd {
+		if tok.ByteAt(i) == b'.' {
 			if dotPos >= 0 {
 				return .Err(FormatLineErr(lineNum, "multiple decimal points in float '" + tok + "'"))
 			}
@@ -302,16 +315,18 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 		i += 1
 	}
 
-	var intDigits = mantPart
-	var fracDigits = ""
+	var intEnd = mantEnd
+	var fracStart = mantEnd
+	var fracEnd = mantEnd
 	if dotPos >= 0 {
-		intDigits = mantPart.Slice(0, dotPos)
-		fracDigits = mantPart.Slice(dotPos + 1, mantPart.Len())
-		if !ValidateDigitUnderscores(intDigits, false) || !ValidateDigitUnderscores(fracDigits, true) {
+		intEnd = dotPos
+		fracStart = dotPos + 1
+		fracEnd = mantEnd
+		if !ValidateDigitUnderscoreRange(tok, mantStart, intEnd, false) || !ValidateDigitUnderscoreRange(tok, fracStart, fracEnd, true) {
 			return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
 		}
 	} else {
-		if expPos < 0 || !ValidateDigitUnderscores(intDigits, false) {
+		if expPos < 0 || !ValidateDigitUnderscoreRange(tok, mantStart, intEnd, false) {
 			return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
 		}
 	}
@@ -321,9 +336,9 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 	var scale10: I64 = 0
 	var rounded = false
 
-	i = 0
-	for i < intDigits.Len() {
-		let b = intDigits.ByteAt(i)
+	i = mantStart
+	for i < intEnd {
+		let b = tok.ByteAt(i)
 		if b != b'_' {
 			let d = (b - b'0') as U64
 			if sig == 0 && d == 0 {
@@ -344,9 +359,9 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 		i += 1
 	}
 
-	i = 0
-	for i < fracDigits.Len() {
-		let b = fracDigits.ByteAt(i)
+	i = fracStart
+	for i < fracEnd {
+		let b = tok.ByteAt(i)
 		if b != b'_' {
 			let d = (b - b'0') as U64
 			if sig == 0 && d == 0 {
@@ -483,8 +498,8 @@ struct Parser {
 def Parser {
 	fun New(src: String) -> Parser {
 		var startPos = 0
-		if src.Len() >= 3 && src.ByteAt(0) == 0xEF as U8 && src.ByteAt(1) == 0xBB as U8 && src.ByteAt(2) == 0xBF as U8 {
-			startPos = 3
+		if src.Len() >= UTF8_BOM_LEN && src.ByteAt(0) == UTF8_BOM_0 && src.ByteAt(1) == UTF8_BOM_1 && src.ByteAt(2) == UTF8_BOM_2 {
+			startPos = UTF8_BOM_LEN
 		}
 		let tbls: List[BuildTable] = []
 		let rootEntries: Map[String, BuildVal] = [:]
@@ -674,16 +689,25 @@ def Parser {
 	fun ParseBasicString(var self) -> String ! String {
 		let startLine = self.line
 		self.pos += 1 // '"'
+		let n = self.src.Len()
 		let sb = StringBuilder.New()
-		for self.pos < self.src.Len() {
+		var segStart = self.pos
+		for self.pos < n {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'"' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				self.pos += 1
 				return .Ok(sb.Build())
 			}
 			if b == b'\\' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				self.pos += 1
 				_ = try self.AppendEscape(sb, false)
+				segStart = self.pos
 				continue
 			}
 			if b == b'\n' || b == b'\r' {
@@ -692,7 +716,6 @@ def Parser {
 			if IsDisallowedSingleLineCtrl(b) {
 				return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
 			}
-			sb.AppendByte(b)
 			self.pos += 1
 		}
 		.Err(FormatLineErr(startLine, "unterminated basic string"))
@@ -702,12 +725,17 @@ def Parser {
 		let startLine = self.line
 		self.pos += 3 // '"""'
 		_ = try self.ConsumeNewline()
+		let n = self.src.Len()
 		let sb = StringBuilder.New()
-		for self.pos < self.src.Len() {
+		var segStart = self.pos
+		for self.pos < n {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'"' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				var qCount = 0
-				for self.pos + qCount < self.src.Len() && self.src.ByteAt(self.pos + qCount) == b'"' && qCount < 6 {
+				for self.pos + qCount < n && self.src.ByteAt(self.pos + qCount) == b'"' && qCount < 6 {
 					qCount += 1
 				}
 				if qCount < 3 {
@@ -717,6 +745,7 @@ def Parser {
 						qi += 1
 					}
 					self.pos += qCount
+					segStart = self.pos
 					continue
 				}
 				if qCount >= 6 {
@@ -731,21 +760,33 @@ def Parser {
 				return .Ok(sb.Build())
 			}
 			if b == b'\\' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				self.pos += 1
 				_ = try self.AppendEscape(sb, true)
+				segStart = self.pos
 				continue
 			}
 			if b == b'\n' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				sb.AppendByte(b'\n')
 				self.pos += 1
 				self.line += 1
+				segStart = self.pos
 				continue
 			}
 			if b == b'\r' {
-				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\n' {
+				if self.pos + 1 < n && self.src.ByteAt(self.pos + 1) == b'\n' {
+					if self.pos > segStart {
+						sb.Append(self.src.Slice(segStart, self.pos))
+					}
 					sb.AppendByte(b'\n')
 					self.pos += 2
 					self.line += 1
+					segStart = self.pos
 					continue
 				}
 				return .Err(FormatLineErr(self.line, "bare carriage return in multiline basic string"))
@@ -753,7 +794,6 @@ def Parser {
 			if IsDisallowedMultilineCtrl(b) {
 				return .Err(FormatLineErr(self.line, "invalid control character in multiline basic string"))
 			}
-			sb.AppendByte(b)
 			self.pos += 1
 		}
 		.Err(FormatLineErr(startLine, "unterminated multiline basic string"))
@@ -762,10 +802,15 @@ def Parser {
 	fun ParseLiteralString(var self) -> String ! String {
 		let startLine = self.line
 		self.pos += 1 // '\''
+		let n = self.src.Len()
 		let sb = StringBuilder.New()
-		for self.pos < self.src.Len() {
+		var segStart = self.pos
+		for self.pos < n {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'\'' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				self.pos += 1
 				return .Ok(sb.Build())
 			}
@@ -775,7 +820,6 @@ def Parser {
 			if IsDisallowedSingleLineCtrl(b) {
 				return .Err(FormatLineErr(self.line, "invalid control character in literal string"))
 			}
-			sb.AppendByte(b)
 			self.pos += 1
 		}
 		.Err(FormatLineErr(startLine, "unterminated literal string"))
@@ -785,12 +829,17 @@ def Parser {
 		let startLine = self.line
 		self.pos += 3 // '''
 		_ = try self.ConsumeNewline()
+		let n = self.src.Len()
 		let sb = StringBuilder.New()
-		for self.pos < self.src.Len() {
+		var segStart = self.pos
+		for self.pos < n {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'\'' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				var qCount = 0
-				for self.pos + qCount < self.src.Len() && self.src.ByteAt(self.pos + qCount) == b'\'' && qCount < 6 {
+				for self.pos + qCount < n && self.src.ByteAt(self.pos + qCount) == b'\'' && qCount < 6 {
 					qCount += 1
 				}
 				if qCount < 3 {
@@ -800,6 +849,7 @@ def Parser {
 						qi += 1
 					}
 					self.pos += qCount
+					segStart = self.pos
 					continue
 				}
 				if qCount >= 6 {
@@ -814,16 +864,24 @@ def Parser {
 				return .Ok(sb.Build())
 			}
 			if b == b'\n' {
+				if self.pos > segStart {
+					sb.Append(self.src.Slice(segStart, self.pos))
+				}
 				sb.AppendByte(b'\n')
 				self.pos += 1
 				self.line += 1
+				segStart = self.pos
 				continue
 			}
 			if b == b'\r' {
-				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\n' {
+				if self.pos + 1 < n && self.src.ByteAt(self.pos + 1) == b'\n' {
+					if self.pos > segStart {
+						sb.Append(self.src.Slice(segStart, self.pos))
+					}
 					sb.AppendByte(b'\n')
 					self.pos += 2
 					self.line += 1
+					segStart = self.pos
 					continue
 				}
 				return .Err(FormatLineErr(self.line, "bare carriage return in multiline literal string"))
@@ -831,7 +889,6 @@ def Parser {
 			if IsDisallowedMultilineCtrl(b) {
 				return .Err(FormatLineErr(self.line, "invalid control character in multiline literal string"))
 			}
-			sb.AppendByte(b)
 			self.pos += 1
 		}
 		.Err(FormatLineErr(startLine, "unterminated multiline literal string"))
@@ -978,7 +1035,7 @@ def Parser {
 	}
 
 	fun ParseValue(var self, depth: I64) -> BuildVal ! String {
-		if depth > 128 {
+		if depth > MAX_NESTING_DEPTH {
 			return .Err(FormatLineErr(self.line, "maximum nesting depth exceeded"))
 		}
 		self.SkipWs()
@@ -1718,32 +1775,41 @@ fun FormatBasicString(s: String) -> String ! String {
 	let hex = "0123456789ABCDEF"
 	let sb = StringBuilder.New()
 	sb.AppendByte(b'"')
+	let n = s.Len()
+	var segStart = 0
 	var i = 0
-	for i < s.Len() {
+	for i < n {
 		let b = s.ByteAt(i)
-		if b == 0x08 as U8 {
-			sb.Append("\\b")
-		} else if b == b'\t' {
-			sb.Append("\\t")
-		} else if b == b'\n' {
-			sb.Append("\\n")
-		} else if b == 0x0C as U8 {
-			sb.Append("\\f")
-		} else if b == b'\r' {
-			sb.Append("\\r")
-		} else if b == b'"' {
-			sb.Append("\\\"")
-		} else if b == b'\\' {
-			sb.Append("\\\\")
-		} else if b < 0x20 as U8 || b == 0x7F as U8 {
-			let v = b as I64
-			sb.Append("\\u00")
-			sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-			sb.AppendByte(hex.ByteAt(v & 15))
-		} else {
-			sb.AppendByte(b)
+		if b < 0x20 as U8 || b == 0x7F as U8 || b == b'"' || b == b'\\' {
+			if i > segStart {
+				sb.Append(s.Slice(segStart, i))
+			}
+			if b == 0x08 as U8 {
+				sb.Append("\\b")
+			} else if b == b'\t' {
+				sb.Append("\\t")
+			} else if b == b'\n' {
+				sb.Append("\\n")
+			} else if b == 0x0C as U8 {
+				sb.Append("\\f")
+			} else if b == b'\r' {
+				sb.Append("\\r")
+			} else if b == b'"' {
+				sb.Append("\\\"")
+			} else if b == b'\\' {
+				sb.Append("\\\\")
+			} else {
+				let v = b as I64
+				sb.Append("\\u00")
+				sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+				sb.AppendByte(hex.ByteAt(v & 15))
+			}
+			segStart = i + 1
 		}
 		i += 1
+	}
+	if n > segStart {
+		sb.Append(s.Slice(segStart, n))
 	}
 	sb.AppendByte(b'"')
 	.Ok(sb.Build())
