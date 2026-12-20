@@ -89,12 +89,14 @@ fun TestParseRealLinManifestAndQueries(t: ^testing.Test) {
 	t.Equal(doc.GetStringOr("generators.1.entry", ""), "tools/class_gen")
 
 	let gens: List[Value] = match doc.GetArray("generators") {
+
 		.Some(xs) => xs
 		.None => {
 			t.Fail("expected generators array")
 			[]
 		}
 	}
+
 	t.Equal(gens.Len(), 2)
 
 	// Round-trip Format -> Parse
@@ -394,12 +396,14 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	let doc = MustParse(t, cleanSrc)
 
 	let out1 = match Format(doc) {
+
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
 			""
 		}
 	}
+
 	// Root scalar keys must appear first in sorted order before [sections]
 	let idxFirst = out1.IndexOf("a_first = ")
 	let idxWhole = out1.IndexOf("whole_float = 3.0")
@@ -416,12 +420,14 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	t.Assert(doc2.Equals(doc), "Parse(Format(doc)) must equal doc")
 
 	let out2 = match Format(doc2) {
+
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
 			""
 		}
 	}
+
 	t.Equal(out2, out1)
 
 	// Non-table root and invalid datetime value must return .Err
@@ -482,4 +488,126 @@ fun TestEdgeCasesEofEmptyAndDirectAccessors(t: ^testing.Test) {
 	ExpectParseErrLine(t, "arr = [1, , 2]\n", 1, "double comma in array")
 	ExpectParseErrLine(t, "k = \nb = 1\n", 1, "missing value before newline")
 	ExpectParseErrLine(t, "a = 1\r", 1, "bare carriage return")
+}
+
+@Test
+fun TestNestedArraysOfTablesMultilineTrimDatetimesUnderscoresAndDuplicateKeys(t: ^testing.Test) {
+	// 1. Nested [[array_of_tables]] (3 levels) with sub-tables
+	let nested = """
+		[[fruits]]
+		name = "apple"
+
+		[fruits.physical]
+		color = "red"
+
+		[[fruits.varieties]]
+		name = "red delicious"
+
+		[[fruits.varieties]]
+		name = "granny smith"
+
+		[[fruits]]
+		name = "banana"
+
+		[[fruits.varieties]]
+		name = "plantain"
+		"""
+	let doc = MustParse(t, nested)
+	t.Equal(doc.GetStringOr("fruits.0.name", ""), "apple")
+	t.Equal(doc.GetStringOr("fruits.0.physical.color", ""), "red")
+	t.Equal(doc.GetStringOr("fruits.0.varieties.0.name", ""), "red delicious")
+	t.Equal(doc.GetStringOr("fruits.0.varieties.1.name", ""), "granny smith")
+	t.Equal(doc.GetStringOr("fruits.1.name", ""), "banana")
+	t.Equal(doc.GetStringOr("fruits.1.varieties.0.name", ""), "plantain")
+	let rt = match doc.Format() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Assert(MustParse(t, rt).Equals(doc), "nested arrays of tables must round-trip")
+
+	// 2. Multiline string first-line newline trimming (LF, CRLF, basic and literal)
+	let mlTrim = "b1 = \"\"\"\nfirst\nsecond\"\"\"\n" + "b2 = \"\"\"\r\nfirst\r\nsecond\"\"\"\r\n" + "l1 = '''\nfirst\nsecond'''\n" + "l2 = '''\r\nfirst\r\nsecond'''\r\n" + "b3 = \"\"\"first\nsecond\"\"\"\n"
+	let mlDoc = MustParse(t, mlTrim)
+	t.Equal(mlDoc.GetStringOr("b1", ""), "first\nsecond")
+	t.Equal(mlDoc.GetStringOr("b2", ""), "first\nsecond")
+	t.Equal(mlDoc.GetStringOr("l1", ""), "first\nsecond")
+	t.Equal(mlDoc.GetStringOr("l2", ""), "first\nsecond")
+	t.Equal(mlDoc.GetStringOr("b3", ""), "first\nsecond")
+
+	// 3. Local date / time boundaries and leap-year validation
+	let dtSrc = "ld = 2000-02-29\nlt = 23:59:59.999999\nldt = 2024-02-29T12:34:56.789\n"
+	let dtDoc = MustParse(t, dtSrc)
+	t.Equal(dtDoc.GetDatetimeOr("ld", ""), "2000-02-29")
+	t.Equal(dtDoc.GetDatetimeOr("lt", ""), "23:59:59.999999")
+	t.Equal(dtDoc.GetDatetimeOr("ldt", ""), "2024-02-29T12:34:56.789")
+	ExpectParseErrLine(t, "d = 1900-02-29\n", 1, "1900 is not a leap year")
+	ExpectParseErrLine(t, "d = 2000-13-01\n", 1, "month 13 invalid")
+	ExpectParseErrLine(t, "d = 2000-01-32\n", 1, "day 32 invalid")
+	ExpectParseErrLine(t, "d = 12:60:00\n", 1, "minute 60 invalid")
+
+	// 4. Integer underscore rules (valid groups + invalid leading/trailing/double/empty)
+	let underDoc = MustParse(t, "a = 1_0_0\nb = -1_000\nd = 0b1_0\ne = 1_2.3_4e1_0\n")
+	t.Equal(underDoc.GetIntOr("a", 0), 100)
+	t.Equal(underDoc.GetIntOr("b", 0), -1000)
+	t.Equal(underDoc.GetIntOr("d", 0), 2)
+	ExpectParseErrLine(t, "x = 0x_1\n", 1, "underscore after base prefix")
+	ExpectParseErrLine(t, "x = 0x1_\n", 1, "trailing underscore in hex")
+	ExpectParseErrLine(t, "x = _1\n", 1, "leading underscore in decimal")
+	ExpectParseErrLine(t, "x = 1._5\n", 1, "fraction leading underscore")
+	ExpectParseErrLine(t, "x = 1e_5\n", 1, "exponent leading underscore")
+	ExpectParseErrLine(t, "x = 1e+_5\n", 1, "exponent sign underscore")
+
+	// 5. Duplicate keys at multiple nesting levels with exact line numbers
+	ExpectParseErrLine(t, "a.b = 1\na.b = 2\n", 2, "duplicate dotted key")
+	ExpectParseErrLine(t, "a.b = 1\na.b.c = 2\n", 2, "dotted key under leaf value")
+	ExpectParseErrLine(t, "t = { a = 1, a = 2 }\n", 1, "duplicate key in inline table")
+	ExpectParseErrLine(t, "[a]\nx = 1\nx = 2\n", 3, "duplicate key in subtable")
+	ExpectParseErrLine(t, "[[arr]]\nx = 1\nx = 2\n", 3, "duplicate key in array-of-tables element")
+}
+
+@Bench
+fun BenchTomlParseAndFormat(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	sb.Append("[package]\nname = \"perf-sample\"\nversion = \"0.1.0\"\ncount = 1_234_567\nratio = 6.626e-34\nwhen = 2024-02-29T12:34:56Z\nitems = [1, 2, 3, \"four\", 5.5]\n\n")
+	var i: I64 = 0
+	for i < 64 {
+		sb.Append("[[generators]]\nname = \"gen-")
+		sb.AppendI64(i)
+		sb.Append("\"\nentry = \"tools/bindgen/p")
+		sb.AppendI64(i)
+		sb.Append("\"\ninputs = [\"api.json\", \"main.lin\"]\n\n")
+		i += 1
+	}
+	let src = sb.Build()
+	let parsed: Value = match Parse(src) {
+		.Ok(v) => v
+		.Err(_) => Value.Table([:])
+	}
+
+	b.Run("parse_64_sections", (sb2) => {
+
+		sb2.SetBytes(src.Len())
+		sb2.Iter(() => {
+			match Parse(src) {
+
+				.Ok(v) => sb2.Keep(v.TypeName().Len())
+				.Err(_) => {}
+			}
+		})
+	})
+
+	b.Run("format_64_sections", (sb2) => {
+
+		sb2.SetBytes(src.Len())
+		sb2.Iter(() => {
+			match Format(parsed) {
+
+				.Ok(out) => sb2.Keep(out.Len())
+				.Err(_) => {}
+			}
+		})
+	})
 }
