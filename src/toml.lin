@@ -14,6 +14,7 @@ pub enum Value {
 }
 
 const MAX_NESTING_DEPTH: I64 = 128
+const MAX_SIGNIFICANT_DIGITS: I64 = 768
 const UTF8_BOM_0: U8 = 0xEF as U8
 const UTF8_BOM_1: U8 = 0xBB as U8
 const UTF8_BOM_2: U8 = 0xBF as U8
@@ -421,7 +422,7 @@ fun Big2DivFloor(A: List[U64], B: List[U64]) -> Big2DivResult {
 	Big2DivResult{ q: q; rem: rem }
 }
 
-fun DecimalDigitsToBits(digits: String, decExp: I64, neg: Bool) -> U64 {
+fun DecimalDigitsToBits(digits: String, decExp: I64, neg: Bool, sticky: Bool) -> U64 {
 	let order = decExp + digits.Len() - 1
 	let signBit = if neg { 0x8000000000000000u64 } else { 0u64 }
 	if order > 310 { return signBit | 0x7FF0000000000000u64 }
@@ -466,7 +467,7 @@ fun DecimalDigitsToBits(digits: String, decExp: I64, neg: Bool) -> U64 {
 	let div = Big2DivFloor(A, B)
 	var k = div.q
 	let cmp = Big2CmpShift(B, div.rem, 1)
-	let roundUp = cmp < 0 || cmp == 0 && k & 1u64 != 0u64
+	let roundUp = cmp < 0 || cmp == 0 && (sticky || k & 1u64 != 0u64)
 	if roundUp {
 		k += 1u64
 	}
@@ -600,7 +601,23 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 		return .Ok(.Float(zero))
 	}
 	let digits = rawDigits.Slice(firstNonZero, rawDigits.Len())
-	let bits = DecimalDigitsToBits(digits, expVal - fracCount, neg)
+	var workDigits = digits
+	var workDecExp = expVal - fracCount
+	var sticky = false
+	if workDigits.Len() > MAX_SIGNIFICANT_DIGITS {
+		let dropped = workDigits.Len() - MAX_SIGNIFICANT_DIGITS
+		workDigits = workDigits.Slice(0, MAX_SIGNIFICANT_DIGITS)
+		workDecExp += dropped
+		var tailIdx = firstNonZero + MAX_SIGNIFICANT_DIGITS
+		for tailIdx < rawDigits.Len() {
+			if rawDigits.ByteAt(tailIdx) != b'0' {
+				sticky = true
+				break
+			}
+			tailIdx += 1
+		}
+	}
+	let bits = DecimalDigitsToBits(workDigits, workDecExp, neg, sticky)
 	.Ok(.Float(BitsToFloat(bits)))
 }
 
@@ -1106,6 +1123,9 @@ def Parser {
 		for self.pos < self.src.Len() {
 			self.SkipWs()
 			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'.' {
+				if parts.Len() >= MAX_NESTING_DEPTH {
+					return .Err("toml: nesting depth exceeds limit")
+				}
 				self.pos += 1
 				let nextKey = try self.ParseSimpleKey()
 				parts.Push(nextKey)
@@ -1259,6 +1279,9 @@ def Parser {
 	}
 
 	fun TraverseHeaderPrefix(var self, path: List[String], lineNum: I64) -> I64 ! String {
+		if path.Len() > MAX_NESTING_DEPTH {
+			return .Err("toml: nesting depth exceeds limit")
+		}
 		var curTid = 0
 		var i = 0
 		for i < path.Len() - 1 {
@@ -1360,6 +1383,9 @@ def Parser {
 	}
 
 	fun InsertDottedKey(var self, baseTid: I64, scopeId: I64, path: List[String], val: BuildVal, lineNum: I64) -> Bool ! String {
+		if path.Len() > MAX_NESTING_DEPTH {
+			return .Err("toml: nesting depth exceeds limit")
+		}
 		var curTid = baseTid
 		var i = 0
 		for i < path.Len() - 1 {
@@ -2186,27 +2212,16 @@ fun RenderDecimalFloat(digits: String, exp10: I64, neg: Bool) -> String {
 	sb.Build()
 }
 
-fun FloatLiteralRoundTrips(cand: String, expected: F64) -> Bool {
-	match ParseTomlFloat(cand, 1) {
-		.Ok(.Float(v)) => v == expected
-		_ => false
-	}
+struct DecimalDigits {
+	digits: String
+	exp10: I64
 }
 
-fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
-	let bits = FloatToBits(mag)
-	let expBits = (bits >> 52u64 & 0x7FFu64) as I64
-	let frac = bits & 0x000FFFFFFFFFFFFFu64
-	var mant = frac
-	var e2 = -1074
-	if expBits != 0 {
-		mant = frac | 0x0010000000000000u64
-		e2 = expBits - 1075
-	}
-	let big = BigFromU64(mant)
+fun DyadicToDecimalDigits(coeff: U64, exp2: I64) -> DecimalDigits {
+	let big = BigFromU64(coeff)
 	var k = 0
-	if e2 >= 0 {
-		var rem = e2
+	if exp2 >= 0 {
+		var rem = exp2
 		for rem >= 33 {
 			BigMulSmall(big, 8589934592u64)
 			rem -= 33
@@ -2216,7 +2231,7 @@ fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 			rem -= 1
 		}
 	} else {
-		k = -e2
+		k = -exp2
 		var rem = k
 		for rem >= 14 {
 			BigMulSmall(big, 6103515625u64)
@@ -2229,13 +2244,59 @@ fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 	}
 	let digits = BigToDecimalDigits(big)
 	let baseExp = digits.Len() - 1 - k
-	let target = if neg { -mag } else { mag }
+	DecimalDigits{ digits: digits; exp10: baseExp }
+}
+
+fun CompareDecimalDigits(digitsA: String, expA: I64, digitsB: String, expB: I64) -> I64 {
+	if expA < expB { return -1 }
+	if expA > expB { return 1 }
+	let maxLen = if digitsA.Len() > digitsB.Len() { digitsA.Len() } else { digitsB.Len() }
+	var i = 0
+	for i < maxLen {
+		let a = if i < digitsA.Len() { digitsA.ByteAt(i) } else { b'0' }
+		let b = if i < digitsB.Len() { digitsB.ByteAt(i) } else { b'0' }
+		if a < b { return -1 }
+		if a > b { return 1 }
+		i += 1
+	}
+	0
+}
+
+fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
+	let bits = FloatToBits(mag)
+	let expBits = (bits >> 52u64 & 0x7FFu64) as I64
+	let frac = bits & 0x000FFFFFFFFFFFFFu64
+	var mant = frac
+	var e2 = -1074
+	if expBits != 0 {
+		mant = frac | 0x0010000000000000u64
+		e2 = expBits - 1075
+	}
+	let exact = DyadicToDecimalDigits(mant, e2)
+	let digits = exact.digits
+	let baseExp = exact.exp10
+
+	// Compute the exact rounding interval once instead of reparsing each candidate.
+	let upper = DyadicToDecimalDigits(mant * 2u64 + 1u64, e2 - 1)
+	var lowerCoeff = mant * 2u64 - 1u64
+	var lowerExp = e2 - 1
+	if expBits != 0 && frac == 0u64 {
+		lowerCoeff = mant * 4u64 - 1u64
+		lowerExp = e2 - 2
+	}
+	let lower = DyadicToDecimalDigits(lowerCoeff, lowerExp)
+	let inclusive = mant & 1u64 == 0u64
+
 	var n = 1
 	for n <= 17 {
 		let rc = RoundedCoeff(digits, n)
 		let exp10 = baseExp + rc.expShift
-		let cand = RenderDecimalFloat(TrimTrailingZeroChars(rc.coeff.ToString()), exp10, neg)
-		if FloatLiteralRoundTrips(cand, target) { return cand }
+		let candDigits = TrimTrailingZeroChars(rc.coeff.ToString())
+		let cand = RenderDecimalFloat(candDigits, exp10, neg)
+		let cLow = CompareDecimalDigits(candDigits, exp10, lower.digits, lower.exp10)
+		let cUp = CompareDecimalDigits(candDigits, exp10, upper.digits, upper.exp10)
+		let inInterval = if inclusive { cLow >= 0 && cUp <= 0 } else { cLow > 0 && cUp < 0 }
+		if inInterval { return cand }
 		n += 1
 	}
 	RenderDecimalFloat(TrimTrailingZeroChars(digits), baseExp, neg)
