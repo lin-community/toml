@@ -5,22 +5,24 @@ Pure-Lin TOML v1.0 parser, document AST, dotted-path query helpers, and determin
 ## Features
 
 - **Full TOML v1.0 parser (`Parse` & `ParseTable`)**:
+  - Strict no-trim scalar parsing: whitespace around keys/values/separators is accepted per TOML 1.0 (`k =  42  `), while illegal embedded whitespace, malformed integers/floats, duplicate keys, and excessive nesting depth (`> 128`) are rejected with 1-based line diagnostics.
   - Bare keys (`[A-Za-z0-9_-]`), quoted keys (`"..."`, `'...'`), and dotted keys (`a.b.c = 1`, `site."google.com" = true`).
   - Basic (`"..."`), multiline basic (`"""..."""` with leading-newline trimming and `\` line-continuation), literal (`'...'`), and multiline literal (`'''...'''`) strings with full `\uXXXX` / `\UXXXXXXXX` Unicode scalar validation.
   - Decimal (`+99`, `-17`, `1_000_000`), hex (`0xdead_beef`), octal (`0o755`), and binary (`0b1101_0110`) 64-bit integers with strict leading-zero, underscore, and overflow checks.
-  - IEEE-754 floats (`3.14`, `-0.01`, `5e+22`, `1e06`, `6.626e-34`, `inf`, `+inf`, `-inf`, `nan`) and RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, and Local Time literals.
+  - IEEE-754 floats (`3.14`, `-0.01`, `5e+22`, `1e06`, `6.626e-34`, `inf`, `+inf`, `-inf`, `nan`) parsed with exact decimal-to-binary64 rounding, plus RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, and Local Time literals.
   - Multi-line arrays with comments and trailing commas, inline tables (`{ x = 1, y = "a" }`), `[table]` sections, and `[[array_of_tables]]` with nested subtables and conflict/redefinition diagnostics including 1-based line numbers.
 - **Recursive `Value` AST & Path Queries**:
   - `Value` algebraic enum: `Str(String)`, `Int(I64)`, `Float(F64)`, `Bool(Bool)`, `Datetime(String)`, `Array(List[Value])`, `Table(Map[String, Value])`.
   - Dotted-path lookup helpers supporting quoted segments and array indices: `GetPath`, `HasPath`, `GetString` / `GetStringOr`, `GetInt` / `GetIntOr`, `GetFloat` / `GetFloatOr`, `GetBool` / `GetBoolOr`, `GetDatetime` / `GetDatetimeOr`, `GetArray`, `GetTable`, and structural `Equals`.
 - **Deterministic Serializer (`Format` & `FormatTable`)**:
   - Emits lexicographically sorted scalar keys first, followed by `[subtables]` and `[[array_of_tables]]` sections so `Parse(Format(doc))` round-trips cleanly.
+  - Exact pure-Lin IEEE-754 decimal formatting keeps float output deterministic and idempotent across native, WASM, and JS targets.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/toml" = "0.1.0"
+"lin-community/toml" = "0.1.3"
 ```
 
 ```bash
@@ -39,7 +41,7 @@ name = "demo"
 version = "0.1.0"
 
 [dependencies]
-"lin-community/toml" = "0.1.0"
+"lin-community/toml" = "0.1.3"
 
 [[generators]]
 name = "bindgen"

@@ -572,7 +572,7 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 		}
 	}
 
-	let digitsBuilder = StringBuilder.New()
+	let digitsBuilder = StringBuilder.WithCapacity(mantEnd - mantStart + 1)
 	var fracCount: I64 = 0
 	i = mantStart
 	for i < intEnd {
@@ -600,13 +600,13 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 		let zero = if neg { -0.0 } else { 0.0 }
 		return .Ok(.Float(zero))
 	}
-	let digits = rawDigits.Slice(firstNonZero, rawDigits.Len())
+	let digits = rawDigits[firstNonZero..rawDigits.Len()]
 	var workDigits = digits
 	var workDecExp = expVal - fracCount
 	var sticky = false
 	if workDigits.Len() > MAX_SIGNIFICANT_DIGITS {
 		let dropped = workDigits.Len() - MAX_SIGNIFICANT_DIGITS
-		workDigits = workDigits.Slice(0, MAX_SIGNIFICANT_DIGITS)
+		workDigits = workDigits[0..MAX_SIGNIFICANT_DIGITS]
 		workDecExp += dropped
 		var tailIdx = firstNonZero + MAX_SIGNIFICANT_DIGITS
 		for tailIdx < rawDigits.Len() {
@@ -623,10 +623,13 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 
 fun LooksLikeDatetimeCandidate(tok: String) -> Bool {
 	if tok.Contains(":") { return true }
-	if tok.Len() >= 5 && IsAsciiDigit(tok.ByteAt(0)) && tok.IndexOf("-") > 0 {
-		let dash = tok.IndexOf("-")
-		let prev = tok.ByteAt(dash - 1)
-		if prev != b'e' && prev != b'E' { return true }
+	if tok.Len() >= 5 && IsAsciiDigit(tok.ByteAt(0)) {
+		if let .Some(dash) = tok.IndexOf("-") {
+			if dash > 0 {
+				let prev = tok.ByteAt(dash - 1)
+				if prev != b'e' && prev != b'E' { return true }
+			}
+		}
 	}
 	false
 }
@@ -646,15 +649,9 @@ fun ClassifyAndParseScalar(tok: String, lineNum: I64) -> Value ! String {
 		return .Err(FormatLineErr(lineNum, "invalid datetime literal '" + tok + "'"))
 	}
 
-	if tok.StartsWith("0x") {
-		return ParseRadixInt(tok.Slice(2, tok.Len()), 16, lineNum)
-	}
-	if tok.StartsWith("0o") {
-		return ParseRadixInt(tok.Slice(2, tok.Len()), 8, lineNum)
-	}
-	if tok.StartsWith("0b") {
-		return ParseRadixInt(tok.Slice(2, tok.Len()), 2, lineNum)
-	}
+	if tok.StartsWith("0x") { return ParseRadixInt(tok[2..tok.Len()], 16, lineNum) }
+	if tok.StartsWith("0o") { return ParseRadixInt(tok[2..tok.Len()], 8, lineNum) }
+	if tok.StartsWith("0b") { return ParseRadixInt(tok[2..tok.Len()], 2, lineNum) }
 
 	if tok.Contains(".") || tok.Contains("e") || tok.Contains("E") {
 		return ParseTomlFloat(tok, lineNum)
@@ -804,7 +801,10 @@ def Parser {
 			i += 1
 		}
 		self.pos += count
-		match Char.FromCode(code) {
+		if code > 0x10FFFF {
+			return .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
+		}
+		match Char.FromCode(code as U32) {
 			.Some(ch) => .Ok(ch)
 			.None => .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
 		}
@@ -885,20 +885,41 @@ def Parser {
 		let startLine = self.line
 		self.pos += 1 // '"'
 		let n = self.src.Len()
-		let sb = StringBuilder.New()
-		var segStart = self.pos
+		let contentStart = self.pos
+		// Fast path: unescaped single-line strings are returned as zero-copy slices.
+		var scan = contentStart
+		for scan < n {
+			let b = self.src.ByteAt(scan)
+			if b == b'"' {
+				self.pos = scan + 1
+				return .Ok(self.src[contentStart..scan])
+			}
+			if b == b'\\' { break }
+			if b == b'\n' || b == b'\r' {
+				return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
+			}
+			if IsDisallowedSingleLineCtrl(b) {
+				return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
+			}
+			scan += 1
+		}
+		if scan >= n {
+			return .Err(FormatLineErr(startLine, "unterminated basic string"))
+		}
+		let sb = StringBuilder.WithCapacity(scan - contentStart + 16)
+		var segStart = contentStart
 		for self.pos < n {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'"' {
 				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
+					sb.Append(self.src[segStart..self.pos])
 				}
 				self.pos += 1
 				return .Ok(sb.Build())
 			}
 			if b == b'\\' {
 				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
+					sb.Append(self.src[segStart..self.pos])
 				}
 				self.pos += 1
 				_ = try self.AppendEscape(sb, false)
@@ -927,7 +948,7 @@ def Parser {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'"' {
 				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
+					sb.Append(self.src[segStart..self.pos])
 				}
 				var qCount = 0
 				for self.pos + qCount < n && self.src.ByteAt(self.pos + qCount) == b'"' && qCount < 6 {
@@ -956,7 +977,7 @@ def Parser {
 			}
 			if b == b'\\' {
 				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
+					sb.Append(self.src[segStart..self.pos])
 				}
 				self.pos += 1
 				_ = try self.AppendEscape(sb, true)
@@ -965,7 +986,7 @@ def Parser {
 			}
 			if b == b'\n' {
 				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
+					sb.Append(self.src[segStart..self.pos])
 				}
 				sb.AppendByte(b'\n')
 				self.pos += 1
@@ -976,7 +997,7 @@ def Parser {
 			if b == b'\r' {
 				if self.pos + 1 < n && self.src.ByteAt(self.pos + 1) == b'\n' {
 					if self.pos > segStart {
-						sb.Append(self.src.Slice(segStart, self.pos))
+						sb.Append(self.src[segStart..self.pos])
 					}
 					sb.AppendByte(b'\n')
 					self.pos += 2
@@ -998,16 +1019,13 @@ def Parser {
 		let startLine = self.line
 		self.pos += 1 // '\''
 		let n = self.src.Len()
-		let sb = StringBuilder.New()
-		var segStart = self.pos
+		let contentStart = self.pos
 		for self.pos < n {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'\'' {
-				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
-				}
+				let end = self.pos
 				self.pos += 1
-				return .Ok(sb.Build())
+				return .Ok(self.src[contentStart..end])
 			}
 			if b == b'\n' || b == b'\r' {
 				return .Err(FormatLineErr(self.line, "unterminated single-line literal string"))
@@ -1031,7 +1049,7 @@ def Parser {
 			let b = self.src.ByteAt(self.pos)
 			if b == b'\'' {
 				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
+					sb.Append(self.src[segStart..self.pos])
 				}
 				var qCount = 0
 				for self.pos + qCount < n && self.src.ByteAt(self.pos + qCount) == b'\'' && qCount < 6 {
@@ -1060,7 +1078,7 @@ def Parser {
 			}
 			if b == b'\n' {
 				if self.pos > segStart {
-					sb.Append(self.src.Slice(segStart, self.pos))
+					sb.Append(self.src[segStart..self.pos])
 				}
 				sb.AppendByte(b'\n')
 				self.pos += 1
@@ -1071,7 +1089,7 @@ def Parser {
 			if b == b'\r' {
 				if self.pos + 1 < n && self.src.ByteAt(self.pos + 1) == b'\n' {
 					if self.pos > segStart {
-						sb.Append(self.src.Slice(segStart, self.pos))
+						sb.Append(self.src[segStart..self.pos])
 					}
 					sb.AppendByte(b'\n')
 					self.pos += 2
@@ -1112,7 +1130,7 @@ def Parser {
 			for self.pos < self.src.Len() && IsBareKeyChar(self.src.ByteAt(self.pos)) {
 				self.pos += 1
 			}
-			return .Ok(self.src.Slice(start, self.pos))
+			return .Ok(self.src[start..self.pos])
 		}
 		.Err(FormatLineErr(self.line, "unexpected character in key"))
 	}
@@ -1278,7 +1296,7 @@ def Parser {
 				}
 			}
 		}
-		let tok = self.src.Slice(start, self.pos)
+		let tok = self.src[start..self.pos]
 		let scalar = try ClassifyAndParseScalar(tok, tokLine)
 		.Ok(.Leaf(scalar))
 	}
@@ -1350,10 +1368,10 @@ def Parser {
 								self.tables.Set(childTid, childTbl)
 								.Ok(childTid)
 							}
-							_ => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path, ".") + "'"))
+							_ => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'"))
 						}
 					}
-					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path, ".") + "' as a table"))
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as a table"))
 				}
 			}
 		}
@@ -1382,7 +1400,7 @@ def Parser {
 						self.tables.Set(parentTid, parentTbl)
 						.Ok(elemTid)
 					}
-					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path, ".") + "' as an array of tables"))
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables"))
 				}
 			}
 		}
@@ -1567,7 +1585,7 @@ fun ParsePathSegments(dottedPath: String) -> ?List[String] {
 			for p.pos < dottedPath.Len() && dottedPath.ByteAt(p.pos) != b'.' {
 				p.pos += 1
 			}
-			let raw = dottedPath.Slice(start, p.pos).TrimRight()
+			let raw = dottedPath[start..p.pos].TrimRight()
 			if raw.Len() == 0 { return .None }
 			segs.Push(raw)
 		}
@@ -1984,7 +2002,7 @@ fun IsValidBareKey(k: String) -> Bool {
 fun FormatBasicString(s: String) -> String ! String {
 	if !s.IsValidUtf8() { return .Err("toml: string contains invalid UTF-8") }
 	let hex = "0123456789ABCDEF"
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(s.Len() + 2)
 	sb.AppendByte(b'"')
 	let n = s.Len()
 	var segStart = 0
@@ -1993,7 +2011,7 @@ fun FormatBasicString(s: String) -> String ! String {
 		let b = s.ByteAt(i)
 		if b < 0x20 as U8 || b == 0x7F as U8 || b == b'"' || b == b'\\' {
 			if i > segStart {
-				sb.Append(s.Slice(segStart, i))
+				sb.Append(s[segStart..i])
 			}
 			if b == 0x08 as U8 {
 				sb.Append("\\b")
@@ -2020,7 +2038,7 @@ fun FormatBasicString(s: String) -> String ! String {
 		i += 1
 	}
 	if n > segStart {
-		sb.Append(s.Slice(segStart, n))
+		sb.Append(s[segStart..n])
 	}
 	sb.AppendByte(b'"')
 	.Ok(sb.Build())
@@ -2033,7 +2051,11 @@ pub fun FormatKey(k: String) -> String ! String {
 }
 
 fun FormatKeyPath(path: List[String]) -> String ! String {
-	let sb = StringBuilder.New()
+	var cap = path.Len()
+	for seg in path {
+		cap += seg.Len() + 2
+	}
+	let sb = StringBuilder.WithCapacity(cap)
 	var i = 0
 	for i < path.Len() {
 		if i > 0 {
@@ -2051,7 +2073,6 @@ struct RoundCoeffResult {
 	expShift: I64
 }
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-028 — avoid F64.ToString() on Linux 0.19.2 (varargs snprintf returns wrong digits).
 fun FloatToBits(v: F64) -> U64 {
 	unsafe {
 		var tmp = v
@@ -2088,7 +2109,7 @@ fun BigMulSmall(limbs: List[U64], m: U64) {
 }
 
 fun BigToDecimalDigits(limbs: List[U64]) -> String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(limbs.Len() * 9 + 1)
 	let digitChars = "0123456789"
 	var top = limbs.Len() - 1
 	sb.Append(limbs[top].ToString())
@@ -2112,7 +2133,7 @@ fun TrimTrailingZeroChars(s: String) -> String {
 	for end > 1 && s.ByteAt(end - 1) == b'0' {
 		end -= 1
 	}
-	s.Slice(0, end)
+	s[0..end]
 }
 
 fun Pow10U64(n: I64) -> U64 {
@@ -2172,7 +2193,7 @@ fun RoundedCoeff(d: String, n: I64) -> RoundCoeffResult {
 }
 
 fun RenderDecimalFloat(digits: String, exp10: I64, neg: Bool) -> String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(digits.Len() + 16)
 	if neg {
 		sb.AppendByte(b'-')
 	}
@@ -2181,9 +2202,9 @@ fun RenderDecimalFloat(digits: String, exp10: I64, neg: Bool) -> String {
 		if exp10 >= 0 {
 			let intDigits = exp10 + 1
 			if len > intDigits {
-				sb.Append(digits.Slice(0, intDigits))
+				sb.Append(digits[0..intDigits])
 				sb.AppendByte(b'.')
-				sb.Append(digits.Slice(intDigits, len))
+				sb.Append(digits[intDigits..len])
 			} else {
 				sb.Append(digits)
 				var z = intDigits - len
@@ -2206,7 +2227,7 @@ fun RenderDecimalFloat(digits: String, exp10: I64, neg: Bool) -> String {
 		sb.AppendByte(digits.ByteAt(0))
 		if len > 1 {
 			sb.AppendByte(b'.')
-			sb.Append(digits.Slice(1, len))
+			sb.Append(digits[1..len])
 		}
 		sb.AppendByte(b'e')
 		if exp10 < 0 {
@@ -2270,6 +2291,7 @@ fun CompareDecimalDigits(digitsA: String, expA: I64, digitsB: String, expB: I64)
 	0
 }
 
+// Exact pure-Lin IEEE-754 decomposition and decimal rounding keeps serialized floats deterministic across platforms.
 fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 	let bits = FloatToBits(mag)
 	let expBits = (bits >> 52u64 & 0x7FFu64) as I64
@@ -2402,7 +2424,7 @@ fun FormatInlineValue(v: Value) -> String ! String {
 }
 
 fun AppendChildPath(prefix: List[String], key: String) -> List[String] {
-	let next: List[String] = []
+	let next: List[String] = List[String].WithCapacity(prefix.Len() + 1)
 	for seg in prefix {
 		next.Push(seg)
 	}
@@ -2486,7 +2508,7 @@ fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[S
 
 /// Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
 pub fun FormatTable(tbl: Map[String, Value]) -> String ! String {
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(256)
 	let rootPrefix: List[String] = []
 	_ = try EmitTableSections(sb, tbl, rootPrefix, false, false)
 	.Ok(sb.Build())

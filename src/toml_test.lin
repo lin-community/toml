@@ -14,6 +14,16 @@ fun MustParse(t: ^testing.Test, src: String) -> Value {
 	}
 }
 
+fun RequireIndex(t: ^testing.Test, index: ?I64, needle: String) -> I64 {
+	match index {
+		.Some(i) => i
+		.None => {
+			t.Fail("expected substring '" + needle + "' in formatted output")
+			-1
+		}
+	}
+}
+
 fun ExpectParseErrLine(t: ^testing.Test, src: String, expectedLine: I64, label: String) {
 	match Parse(src) {
 		.Ok(_) => t.Fail("expected Parse error for " + label)
@@ -404,12 +414,12 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	}
 
 	// Root scalar keys must appear first in sorted order before [sections]
-	let idxFirst = out1.IndexOf("a_first = ")
-	let idxWhole = out1.IndexOf("whole_float = 3.0")
-	let idxLast = out1.IndexOf("z_last = true")
-	let idxAlpha = out1.IndexOf("[alpha.\"beta.gamma\"]")
-	let idxEmpty = out1.IndexOf("[empty_section]")
-	let idxZeta = out1.IndexOf("[zeta]")
+	let idxFirst = RequireIndex(t, out1.IndexOf("a_first = "), "a_first = ")
+	let idxWhole = RequireIndex(t, out1.IndexOf("whole_float = 3.0"), "whole_float = 3.0")
+	let idxLast = RequireIndex(t, out1.IndexOf("z_last = true"), "z_last = true")
+	let idxAlpha = RequireIndex(t, out1.IndexOf("[alpha.\"beta.gamma\"]"), "[alpha.\"beta.gamma\"]")
+	let idxEmpty = RequireIndex(t, out1.IndexOf("[empty_section]"), "[empty_section]")
+	let idxZeta = RequireIndex(t, out1.IndexOf("[zeta]"), "[zeta]")
 
 	t.Assert(idxFirst == 0, "a_first should be emitted first")
 	t.Assert(idxWhole > idxFirst && idxLast > idxWhole, "scalar keys should be sorted")
@@ -752,44 +762,31 @@ fun TestTomlLongMantissaFloatFastAndAccurate(t: ^testing.Test) {
 	t.Assert(diff < 1.0e-16, "long mantissa float should be close to 1/9")
 }
 
-@Bench
-fun BenchTomlParseAndFormat(b: ^testing.Bench) {
-	let sb = StringBuilder.New()
-	sb.Append("[package]\nname = \"perf-sample\"\nversion = \"0.1.0\"\ncount = 1_234_567\nratio = 6.626e-34\nwhen = 2024-02-29T12:34:56Z\nitems = [1, 2, 3, \"four\", 5.5]\n\n")
-	var i: I64 = 0
-	for i < 64 {
-		sb.Append("[[generators]]\nname = \"gen-")
-		sb.AppendI64(i)
-		sb.Append("\"\nentry = \"tools/bindgen/p")
-		sb.AppendI64(i)
-		sb.Append("\"\ninputs = [\"api.json\", \"main.lin\"]\n\n")
-		i += 1
+@Test
+fun TestParseWhitespaceAroundKeysAndValues(t: ^testing.Test) {
+	let src = "  k =  42  \n" + "\ttabbed\t=\t7\t# trailing comment\n" + "flt =  3.5  \n" + "crlf =  12  \r\n" + "arr = [  1 ,  2 ,  { x =  9  }  ]  \n" + "inline = { a =  1  , b =  2  }\n"
+	let doc = MustParse(t, src)
+	t.Equal(doc.GetIntOr("k", 0), 42)
+	t.Equal(doc.GetIntOr("tabbed", 0), 7)
+	t.Equal(doc.GetFloatOr("flt", 0.0), 3.5)
+	t.Equal(doc.GetIntOr("crlf", 0), 12)
+	t.Equal(doc.GetIntOr("arr.0", 0), 1)
+	t.Equal(doc.GetIntOr("arr.1", 0), 2)
+	t.Equal(doc.GetIntOr("arr.2.x", 0), 9)
+	t.Equal(doc.GetIntOr("inline.a", 0), 1)
+	t.Equal(doc.GetIntOr("inline.b", 0), 2)
+
+	// Whitespace around keys and dotted separators is valid TOML; values themselves must not contain embedded spaces.
+	let spacedKey = MustParse(t, " a . b = 42 \n")
+	t.Equal(spacedKey.GetIntOr("a.b", 0), 42)
+}
+
+@Test
+fun TestRejectIllegalIntegerAndFloatFormats(t: ^testing.Test) {
+	let badValues = ["42abc", "1 2", "1e", "1e+", "1e-", "1.2.3", ".5", "5.", "0x", "0xG", "0o8", "0b102", "++1", "--1", "+-1", "1_000_", "1__0", "0x_1", "0x1_", "1e_5", "1._5", "- 1", "+ 1", "01", "-01", "0x1p2", "nan1", "infinity", "tru", "falsee", "1.0e", "1e+1.0"]
+	for bad in badValues {
+		ExpectParseErrLine(t, "x = " + bad + "\n", 1, "illegal number format: " + bad)
 	}
-	let src = sb.Build()
-	let parsed: Value = match Parse(src) {
-		.Ok(v) => v
-		.Err(_) => Value.Table([:])
-	}
-
-	b.Run("parse_64_sections", (sb2) => {
-		sb2.SetBytes(src.Len())
-		sb2.Iter(() => {
-			match Parse(src) {
-
-				.Ok(v) => sb2.Keep(v.TypeName().Len())
-				.Err(_) => {}
-			}
-		})
-	})
-
-	b.Run("format_64_sections", (sb2) => {
-		sb2.SetBytes(src.Len())
-		sb2.Iter(() => {
-			match Format(parsed) {
-
-				.Ok(out) => sb2.Keep(out.Len())
-				.Err(_) => {}
-			}
-		})
-	})
+	ExpectParseErrLine(t, "x = 42 43\n", 1, "embedded whitespace between tokens")
+	ExpectParseErrLine(t, "x = [1 2]\n", 1, "missing comma in array")
 }

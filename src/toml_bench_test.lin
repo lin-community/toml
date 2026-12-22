@@ -1,0 +1,46 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Bench
+fun BenchTomlParseAndFormat(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	sb.Append("[package]\nname = \"perf-sample\"\nversion = \"0.1.0\"\ncount = 1_234_567\nratio = 6.626e-34\nwhen = 2024-02-29T12:34:56Z\nitems = [1, 2, 3, \"four\", 5.5]\n\n")
+	var i: I64 = 0
+	for i < 64 {
+		sb.Append("[[generators]]\nname = \"gen-")
+		sb.AppendI64(i)
+		sb.Append("\"\nentry = \"tools/bindgen/p")
+		sb.AppendI64(i)
+		sb.Append("\"\ninputs = [\"api.json\", \"main.lin\"]\n\n")
+		i += 1
+	}
+	let src = sb.Build()
+	let parsed: Value = match Parse(src) {
+		.Ok(v) => v
+		.Err(_) => Value.Table([:])
+	}
+
+	b.Run("parse_64_sections", (sb2) => {
+		sb2.SetBytes(src.Len())
+		sb2.Iter(() => {
+			match Parse(src) {
+
+				.Ok(v) => sb2.Keep(v.TypeName().Len())
+				.Err(_) => {}
+			}
+		})
+	})
+
+	b.Run("format_64_sections", (sb2) => {
+		sb2.SetBytes(src.Len())
+		sb2.Iter(() => {
+			match Format(parsed) {
+
+				.Ok(out) => sb2.Keep(out.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+}

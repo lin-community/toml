@@ -1,7 +1,7 @@
 [package]
 name = "toml"
 version = "0.1.3"
-lin = ">=0.19.1"
+lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin TOML v1.0 parser, document AST, path query helpers, and deterministic serializer."
 description_zh = "纯 Lin 实现的 TOML v1.0 解析器、文档树查询与确定性序列化库。"
