@@ -623,10 +623,13 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
 
 fun LooksLikeDatetimeCandidate(tok: String) -> Bool {
 	if tok.Contains(":") { return true }
-	if tok.Len() >= 5 && IsAsciiDigit(tok.ByteAt(0)) && tok.IndexOf("-") > 0 {
-		let dash = tok.IndexOf("-")
-		let prev = tok.ByteAt(dash - 1)
-		if prev != b'e' && prev != b'E' { return true }
+	if tok.Len() >= 5 && IsAsciiDigit(tok.ByteAt(0)) {
+		if let .Some(dash) = tok.IndexOf("-") {
+			if dash > 0 {
+				let prev = tok.ByteAt(dash - 1)
+				if prev != b'e' && prev != b'E' { return true }
+			}
+		}
 	}
 	false
 }
@@ -804,7 +807,7 @@ def Parser {
 			i += 1
 		}
 		self.pos += count
-		match Char.FromCode(code) {
+		match Char.FromCode(code as U32) {
 			.Some(ch) => .Ok(ch)
 			.None => .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
 		}
@@ -1350,10 +1353,10 @@ def Parser {
 								self.tables.Set(childTid, childTbl)
 								.Ok(childTid)
 							}
-							_ => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path, ".") + "'"))
+							_ => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'"))
 						}
 					}
-					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path, ".") + "' as a table"))
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as a table"))
 				}
 			}
 		}
@@ -1382,7 +1385,7 @@ def Parser {
 						self.tables.Set(parentTid, parentTbl)
 						.Ok(elemTid)
 					}
-					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path, ".") + "' as an array of tables"))
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables"))
 				}
 			}
 		}

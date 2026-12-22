@@ -404,12 +404,30 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	}
 
 	// Root scalar keys must appear first in sorted order before [sections]
-	let idxFirst = out1.IndexOf("a_first = ")
-	let idxWhole = out1.IndexOf("whole_float = 3.0")
-	let idxLast = out1.IndexOf("z_last = true")
-	let idxAlpha = out1.IndexOf("[alpha.\"beta.gamma\"]")
-	let idxEmpty = out1.IndexOf("[empty_section]")
-	let idxZeta = out1.IndexOf("[zeta]")
+	let idxFirst = match out1.IndexOf("a_first = ") {
+		.Some(v) => v
+		.None => -1
+	}
+	let idxWhole = match out1.IndexOf("whole_float = 3.0") {
+		.Some(v) => v
+		.None => -1
+	}
+	let idxLast = match out1.IndexOf("z_last = true") {
+		.Some(v) => v
+		.None => -1
+	}
+	let idxAlpha = match out1.IndexOf("[alpha.\"beta.gamma\"]") {
+		.Some(v) => v
+		.None => -1
+	}
+	let idxEmpty = match out1.IndexOf("[empty_section]") {
+		.Some(v) => v
+		.None => -1
+	}
+	let idxZeta = match out1.IndexOf("[zeta]") {
+		.Some(v) => v
+		.None => -1
+	}
 
 	t.Assert(idxFirst == 0, "a_first should be emitted first")
 	t.Assert(idxWhole > idxFirst && idxLast > idxWhole, "scalar keys should be sorted")
