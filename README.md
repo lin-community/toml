@@ -22,7 +22,7 @@ Pure-Lin TOML v1.0 parser, document AST, dotted-path query helpers, and determin
 
 ```toml
 [dependencies]
-"lin-community/toml" = "0.1.3"
+"lin-community/toml" = "0.1.5"
 ```
 
 ```bash
@@ -41,7 +41,7 @@ name = "demo"
 version = "0.1.0"
 
 [dependencies]
-"lin-community/toml" = "0.1.3"
+"lin-community/toml" = "0.1.5"
 
 [[generators]]
 name = "bindgen"
