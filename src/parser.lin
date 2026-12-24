@@ -1,0 +1,524 @@
+import std.strings
+
+def Parser {
+	fun MaterializeVal(self, bv: BuildVal) -> Value {
+		match bv {
+			.Leaf(v) => v
+			.StaticArr(items) => {
+				let out: List[Value] = []
+				for item in items {
+					out.Push(self.MaterializeVal(item))
+				}
+				.Array(out)
+			}
+			.Tbl(tid) => .Table(self.MaterializeTable(tid))
+			.ArrOfTbls(tids) => {
+				let out: List[Value] = []
+				for tid in tids {
+					out.Push(.Table(self.MaterializeTable(tid)))
+				}
+				.Array(out)
+			}
+		}
+	}
+
+	fun MaterializeTable(self, tid: I64) -> Map[String, Value] {
+		let srcTbl = self.tables[tid]
+		let out: Map[String, Value] = [:]
+		let ks = srcTbl.entries.Keys()
+		for k in ks {
+			if let .Some(bv) = srcTbl.entries.Get(k) {
+				out.Set(k, self.MaterializeVal(bv))
+			}
+		}
+		out
+	}
+
+	fun ParseDocument(var self) -> Map[String, Value] ! String {
+		var currentTid = 0
+		var currentScopeId = 0
+		for self.pos < self.src.Len() {
+			_ = try self.SkipWsCommentsAndNewlines()
+			if self.pos >= self.src.Len() { break }
+
+			let stmtLine = self.line
+			if self.src.ByteAt(self.pos) == b'[' {
+				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'[' {
+					self.pos += 2
+					let path = try self.ParseDottedKey()
+					self.SkipWs()
+					if self.pos + 1 >= self.src.Len() || self.src.ByteAt(self.pos) != b']' || self.src.ByteAt(self.pos + 1) != b']' {
+						return .Err(FormatLineErr(self.line, "expected closing ']]' for array of tables header"))
+					}
+					self.pos += 2
+					_ = try self.ExpectEndOfStatement()
+					currentTid = try self.OpenArrayOfTablesHeader(path, stmtLine)
+					currentScopeId = self.AllocScopeId()
+				} else {
+					self.pos += 1
+					let path = try self.ParseDottedKey()
+					self.SkipWs()
+					if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b']' {
+						return .Err(FormatLineErr(self.line, "expected closing ']' for table header"))
+					}
+					self.pos += 1
+					_ = try self.ExpectEndOfStatement()
+					currentTid = try self.OpenTableHeader(path, stmtLine)
+					currentScopeId = self.AllocScopeId()
+				}
+			} else {
+				let keyPath = try self.ParseDottedKey()
+				self.SkipWs()
+				if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'=' {
+					return .Err(FormatLineErr(self.line, "expected '=' after key"))
+				}
+				self.pos += 1
+				let targetDepth = self.tables[currentTid].depth + keyPath.Len() - 1
+				let val = try self.ParseValue(targetDepth)
+				_ = try self.ExpectEndOfStatement()
+				_ = try self.InsertDottedKey(currentTid, currentScopeId, keyPath, val, stmtLine)
+			}
+		}
+		.Ok(self.MaterializeTable(0))
+	}
+}
+
+/// Parses a TOML v1.0 document string into its root `Map[String, Value]` table.
+pub fun ParseTable(src: String) -> Map[String, Value] ! String {
+	if !src.IsValidUtf8() { return .Err("toml: line 1: input is not valid UTF-8") }
+	var p = Parser.New(src)
+	p.ParseDocument()
+}
+
+/// Parses a TOML v1.0 document string into a `Value.Table` AST node.
+pub fun Parse(src: String) -> Value ! String {
+	let tbl = try ParseTable(src)
+	.Ok(.Table(tbl))
+}
+
+fun ParsePathSegments(dottedPath: String) -> ?List[String] {
+	let segs: List[String] = []
+	if dottedPath.Len() == 0 { return .Some(segs) }
+	var p = Parser.New(dottedPath)
+	for p.pos < dottedPath.Len() {
+		p.SkipWs()
+		if p.pos >= dottedPath.Len() { return .None }
+		let b = dottedPath.ByteAt(p.pos)
+		if b == b'"' {
+			match p.ParseBasicString() {
+				.Ok(s) => segs.Push(s)
+				.Err(_) => return .None
+			}
+		} else if b == b'\'' {
+			match p.ParseLiteralString() {
+				.Ok(s) => segs.Push(s)
+				.Err(_) => return .None
+			}
+		} else {
+			let start = p.pos
+			for p.pos < dottedPath.Len() && dottedPath.ByteAt(p.pos) != b'.' {
+				p.pos += 1
+			}
+			let raw = dottedPath[start..p.pos].TrimRight()
+			if raw.Len() == 0 { return .None }
+			segs.Push(raw)
+		}
+		p.SkipWs()
+		if p.pos < dottedPath.Len() {
+			if dottedPath.ByteAt(p.pos) != b'.' { return .None }
+			p.pos += 1
+			if p.pos >= dottedPath.Len() { return .None }
+		}
+	}
+	.Some(segs)
+}
+
+fun ParseArrayIndex(seg: String) -> ?I64 {
+	if seg.Len() == 0 { return .None }
+	if seg.Len() > 1 && seg.ByteAt(0) == b'0' { return .None }
+	var i = 0
+	for i < seg.Len() {
+		if !IsAsciiDigit(seg.ByteAt(i)) { return .None }
+		i += 1
+	}
+	I64.Parse(seg)
+}
+
+def Value {
+	/// Returns the TOML type name (`"string"`, `"integer"`, `"float"`, `"boolean"`, `"datetime"`, `"array"`, or `"table"`).
+	pub fun TypeName(self) -> String {
+		match self {
+			.Str(_) => "string"
+			.Int(_) => "integer"
+			.Float(_) => "float"
+			.Bool(_) => "boolean"
+			.Datetime(_) => "datetime"
+			.Array(_) => "array"
+			.Table(_) => "table"
+		}
+	}
+
+	/// Deep structural equality check between two TOML `Value` trees (treats `NaN == NaN` as `true`).
+
+	pub fun Equals(self, other: Value) -> Bool {
+		match self {
+			.Str(a) => {
+				match other {
+					.Str(b) => a == b
+					_ => false
+				}
+			}
+			.Int(a) => {
+				match other {
+					.Int(b) => a == b
+					_ => false
+				}
+			}
+			.Float(a) => {
+				match other {
+					.Float(b) => {
+						if a != a && b != b { return true }
+						a == b
+					}
+					_ => false
+				}
+			}
+			.Bool(a) => {
+				match other {
+					.Bool(b) => a == b
+					_ => false
+				}
+			}
+			.Datetime(a) => {
+				match other {
+					.Datetime(b) => a == b
+					_ => false
+				}
+			}
+			.Array(a) => {
+				match other {
+					.Array(b) => {
+						if a.Len() != b.Len() { return false }
+						var i = 0
+						for i < a.Len() {
+							if !a[i].Equals(b[i]) { return false }
+							i += 1
+						}
+						true
+					}
+					_ => false
+				}
+			}
+			.Table(a) => {
+				match other {
+					.Table(b) => {
+						if a.Len() != b.Len() { return false }
+						let ks = a.Keys()
+						for k in ks {
+							match a.Get(k) {
+								.None => return false
+								.Some(av) => {
+									match b.Get(k) {
+										.None => return false
+										.Some(bv) => {
+											if !av.Equals(bv) { return false }
+										}
+									}
+								}
+							}
+						}
+						true
+					}
+					_ => false
+				}
+			}
+		}
+	}
+
+	/// Looks up an exact single key `key` directly on a `Value.Table` (without splitting on `.`).
+
+	pub fun Get(self, key: String) -> ?Value {
+		match self {
+			.Table(m) => m.Get(key)
+			_ => .None
+		}
+	}
+
+	/// Returns `true` if `self` is a `Value.Table` containing exact key `key`.
+
+	pub fun Has(self, key: String) -> Bool {
+		match self {
+			.Table(m) => m.Has(key)
+			_ => false
+		}
+	}
+
+	/// Looks up a value by dotted path (supports quoted key segments such as `site."google.com"` and array indices such as `generators.0.name`).
+
+	pub fun GetPath(self, dottedPath: String) -> ?Value {
+		if dottedPath == "" { return self.Get("") }
+		let segs = match ParsePathSegments(dottedPath) {
+			.Some(s) => s
+			.None => return .None
+		}
+		var cur = self
+		for seg in segs {
+			match cur {
+				.Table(m) => {
+					match m.Get(seg) {
+						.Some(nextVal) => {
+							cur = nextVal
+						}
+						.None => {
+							return .None
+						}
+					}
+				}
+				.Array(items) => {
+					match ParseArrayIndex(seg) {
+						.Some(idx) => {
+							if idx < 0 || idx >= items.Len() { return .None }
+							cur = items[idx]
+						}
+						.None => return .None
+					}
+				}
+				_ => return .None
+			}
+		}
+		.Some(cur)
+	}
+
+	/// Returns `true` if `dottedPath` resolves to a value inside `self`.
+
+	pub fun HasPath(self, dottedPath: String) -> Bool {
+		match self.GetPath(dottedPath) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Extracts `String` if `self` is `Value.Str`.
+
+	pub fun AsString(self) -> ?String {
+		match self {
+			.Str(s) => .Some(s)
+			_ => .None
+		}
+	}
+
+	/// Extracts `String` if `self` is `Value.Str`, or `fallback` otherwise.
+
+	pub fun AsStringOr(self, fallback: String) -> String {
+		match self {
+			.Str(s) => s
+			_ => fallback
+		}
+	}
+
+	/// Extracts `I64` if `self` is `Value.Int`.
+
+	pub fun AsInt(self) -> ?I64 {
+		match self {
+			.Int(n) => .Some(n)
+			_ => .None
+		}
+	}
+
+	/// Extracts `I64` if `self` is `Value.Int`, or `fallback` otherwise.
+
+	pub fun AsIntOr(self, fallback: I64) -> I64 {
+		match self {
+			.Int(n) => n
+			_ => fallback
+		}
+	}
+
+	/// Extracts `F64` if `self` is `Value.Float`.
+
+	pub fun AsFloat(self) -> ?F64 {
+		match self {
+			.Float(f) => .Some(f)
+			_ => .None
+		}
+	}
+
+	/// Extracts `F64` if `self` is `Value.Float`, or `fallback` otherwise.
+
+	pub fun AsFloatOr(self, fallback: F64) -> F64 {
+		match self {
+			.Float(f) => f
+			_ => fallback
+		}
+	}
+
+	/// Extracts `Bool` if `self` is `Value.Bool`.
+
+	pub fun AsBool(self) -> ?Bool {
+		match self {
+			.Bool(b) => .Some(b)
+			_ => .None
+		}
+	}
+
+	/// Extracts `Bool` if `self` is `Value.Bool`, or `fallback` otherwise.
+
+	pub fun AsBoolOr(self, fallback: Bool) -> Bool {
+		match self {
+			.Bool(b) => b
+			_ => fallback
+		}
+	}
+
+	/// Extracts the RFC 3339 / ISO 8601 string if `self` is `Value.Datetime`.
+
+	pub fun AsDatetime(self) -> ?String {
+		match self {
+			.Datetime(dt) => .Some(dt)
+			_ => .None
+		}
+	}
+
+	/// Extracts the RFC 3339 / ISO 8601 string if `self` is `Value.Datetime`, or `fallback` otherwise.
+
+	pub fun AsDatetimeOr(self, fallback: String) -> String {
+		match self {
+			.Datetime(dt) => dt
+			_ => fallback
+		}
+	}
+
+	/// Extracts `List[Value]` if `self` is `Value.Array`.
+
+	pub fun AsArray(self) -> ?List[Value] {
+		match self {
+			.Array(xs) => .Some(xs)
+			_ => .None
+		}
+	}
+
+	/// Extracts `Map[String, Value]` if `self` is `Value.Table`.
+
+	pub fun AsTable(self) -> ?Map[String, Value] {
+		match self {
+			.Table(m) => .Some(m)
+			_ => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `String` value if it is `Value.Str`.
+
+	pub fun GetString(self, dottedPath: String) -> ?String {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsString()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `String` value, or `fallback` if absent or not a string.
+
+	pub fun GetStringOr(self, dottedPath: String, fallback: String) -> String {
+		match self.GetString(dottedPath) {
+			.Some(s) => s
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `I64` value if it is `Value.Int`.
+
+	pub fun GetInt(self, dottedPath: String) -> ?I64 {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsInt()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `I64` value, or `fallback` if absent or not an integer.
+
+	pub fun GetIntOr(self, dottedPath: String, fallback: I64) -> I64 {
+		match self.GetInt(dottedPath) {
+			.Some(n) => n
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `F64` value if it is `Value.Float`.
+
+	pub fun GetFloat(self, dottedPath: String) -> ?F64 {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsFloat()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `F64` value, or `fallback` if absent or not a float.
+
+	pub fun GetFloatOr(self, dottedPath: String, fallback: F64) -> F64 {
+		match self.GetFloat(dottedPath) {
+			.Some(f) => f
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `Bool` value if it is `Value.Bool`.
+
+	pub fun GetBool(self, dottedPath: String) -> ?Bool {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsBool()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `Bool` value, or `fallback` if absent or not a boolean.
+
+	pub fun GetBoolOr(self, dottedPath: String, fallback: Bool) -> Bool {
+		match self.GetBool(dottedPath) {
+			.Some(b) => b
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its datetime literal if it is `Value.Datetime`.
+
+	pub fun GetDatetime(self, dottedPath: String) -> ?String {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsDatetime()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its datetime literal, or `fallback` if absent or not a datetime.
+
+	pub fun GetDatetimeOr(self, dottedPath: String, fallback: String) -> String {
+		match self.GetDatetime(dottedPath) {
+			.Some(dt) => dt
+			.None => fallback
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `List[Value]` if it is `Value.Array`.
+
+	pub fun GetArray(self, dottedPath: String) -> ?List[Value] {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsArray()
+			.None => .None
+		}
+	}
+
+	/// Resolves `dottedPath` and returns its `Map[String, Value]` if it is `Value.Table`.
+
+	pub fun GetTable(self, dottedPath: String) -> ?Map[String, Value] {
+		match self.GetPath(dottedPath) {
+			.Some(v) => v.AsTable()
+			.None => .None
+		}
+	}
+
+	/// Deterministically serializes this `Value.Table` document into TOML v1.0 text.
+
+	pub fun Format(self) -> String ! String {
+		Format(self)
+	}
+}
+
+// --- Deterministic TOML v1.0 Serializer ---

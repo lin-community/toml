@@ -1,0 +1,9 @@
+import std.strings
+
+/// Deterministically serializes a root `Value.Table` document into TOML v1.0 text (sorted scalar keys first, then `[subtables]` and `[[array_of_tables]]`).
+pub fun Format(val: Value) -> String ! String {
+	match val {
+		.Table(tbl) => FormatTable(tbl)
+		_ => .Err("toml: top-level value to Format must be Value.Table")
+	}
+}

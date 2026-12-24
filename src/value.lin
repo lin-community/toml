@@ -1,0 +1,527 @@
+import std.strings
+
+fun IsValidBareKey(k: String) -> Bool {
+	if k.Len() == 0 { return false }
+	var i = 0
+	for i < k.Len() {
+		if !IsBareKeyChar(k.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+fun FormatBasicString(s: String) -> String ! String {
+	if !s.IsValidUtf8() { return .Err("toml: string contains invalid UTF-8") }
+	let hex = "0123456789ABCDEF"
+	let sb = StringBuilder.WithCapacity(s.Len() + 2)
+	sb.AppendByte(b'"')
+	let n = s.Len()
+	var segStart = 0
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < 0x20 as U8 || b == 0x7F as U8 || b == b'"' || b == b'\\' {
+			if i > segStart {
+				sb.Append(s[segStart..i])
+			}
+			if b == 0x08 as U8 {
+				sb.Append("\\b")
+			} else if b == b'\t' {
+				sb.Append("\\t")
+			} else if b == b'\n' {
+				sb.Append("\\n")
+			} else if b == 0x0C as U8 {
+				sb.Append("\\f")
+			} else if b == b'\r' {
+				sb.Append("\\r")
+			} else if b == b'"' {
+				sb.Append("\\\"")
+			} else if b == b'\\' {
+				sb.Append("\\\\")
+			} else {
+				let v = b as I64
+				sb.Append("\\u00")
+				sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+				sb.AppendByte(hex.ByteAt(v & 15))
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if n > segStart {
+		sb.Append(s[segStart..n])
+	}
+	sb.AppendByte(b'"')
+	.Ok(sb.Build())
+}
+
+/// Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
+pub fun FormatKey(k: String) -> String ! String {
+	if IsValidBareKey(k) { return .Ok(k) }
+	FormatBasicString(k)
+}
+
+fun FormatKeyPath(path: List[String]) -> String ! String {
+	var cap = path.Len()
+	for seg in path {
+		cap += seg.Len() + 2
+	}
+	let sb = StringBuilder.WithCapacity(cap)
+	var i = 0
+	for i < path.Len() {
+		if i > 0 {
+			sb.AppendByte(b'.')
+		}
+		let ek = try FormatKey(path[i])
+		sb.Append(ek)
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+struct RoundCoeffResult {
+	coeff: U64
+	expShift: I64
+}
+
+fun FloatToBits(v: F64) -> U64 {
+	// SAFETY: identical-size stack IEEE-754 bit reinterpretation (F64 <-> U64).
+	unsafe {
+		var tmp = v
+		*(&tmp as *U64)
+	}
+}
+
+fun BigFromU64(v: U64) -> List[U64] {
+	let limbs: List[U64] = []
+	var x = v
+	if x == 0u64 {
+		limbs.Push(0u64)
+	}
+	for x > 0u64 {
+		limbs.Push(x % 1000000000u64)
+		x = x / 1000000000u64
+	}
+	limbs
+}
+
+fun BigMulSmall(limbs: List[U64], m: U64) {
+	var carry = 0u64
+	var i = 0
+	for i < limbs.Len() {
+		let prod = limbs[i] * m + carry
+		limbs[i] = prod % 1000000000u64
+		carry = prod / 1000000000u64
+		i += 1
+	}
+	for carry > 0u64 {
+		limbs.Push(carry % 1000000000u64)
+		carry = carry / 1000000000u64
+	}
+}
+
+fun BigToDecimalDigits(limbs: List[U64]) -> String {
+	let sb = StringBuilder.WithCapacity(limbs.Len() * 9 + 1)
+	let digitChars = "0123456789"
+	var top = limbs.Len() - 1
+	sb.Append(limbs[top].ToString())
+	top -= 1
+	for top >= 0 {
+		var chunk = limbs[top]
+		var div = 100000000u64
+		for div > 0u64 {
+			let d = chunk / div
+			sb.AppendByte(digitChars.ByteAt(d as I64))
+			chunk = chunk % div
+			div = div / 10u64
+		}
+		top -= 1
+	}
+	sb.Build()
+}
+
+fun TrimTrailingZeroChars(s: String) -> String {
+	var end = s.Len()
+	for end > 1 && s.ByteAt(end - 1) == b'0' {
+		end -= 1
+	}
+	s[0..end]
+}
+
+fun Pow10U64(n: I64) -> U64 {
+	var p = 1u64
+	var i = 0
+	for i < n {
+		p = p * 10u64
+		i += 1
+	}
+	p
+}
+
+fun ParseDigitsU64(d: String, count: I64) -> U64 {
+	var v = 0u64
+	var i = 0
+	for i < count {
+		v = v * 10u64 + (d.ByteAt(i) - b'0') as U64
+		i += 1
+	}
+	v
+}
+
+fun RoundedCoeff(d: String, n: I64) -> RoundCoeffResult {
+	let len = d.Len()
+	if n >= len {
+		return RoundCoeffResult{ coeff: ParseDigitsU64(d, len); expShift: 0 }
+	}
+	var q = ParseDigitsU64(d, n)
+	let next = d.ByteAt(n)
+	var roundUp = false
+	if next > b'5' {
+		roundUp = true
+	} else if next == b'5' {
+		var restNonZero = false
+		var r = n + 1
+		for r < len {
+			if d.ByteAt(r) != b'0' {
+				restNonZero = true
+				break
+			}
+			r += 1
+		}
+		if restNonZero {
+			roundUp = true
+		} else {
+			let lastKept = (d.ByteAt(n - 1) - b'0') as I64
+			roundUp = lastKept % 2 == 1
+		}
+	}
+	if roundUp {
+		q += 1u64
+		if q == Pow10U64(n) {
+			return RoundCoeffResult{ coeff: Pow10U64(n - 1); expShift: 1 }
+		}
+	}
+	RoundCoeffResult{ coeff: q; expShift: 0 }
+}
+
+fun RenderDecimalFloat(digits: String, exp10: I64, neg: Bool) -> String {
+	let sb = StringBuilder.WithCapacity(digits.Len() + 16)
+	if neg {
+		sb.AppendByte(b'-')
+	}
+	let len = digits.Len()
+	if exp10 >= -4 && exp10 < 17 {
+		if exp10 >= 0 {
+			let intDigits = exp10 + 1
+			if len > intDigits {
+				sb.Append(digits[0..intDigits])
+				sb.AppendByte(b'.')
+				sb.Append(digits[intDigits..len])
+			} else {
+				sb.Append(digits)
+				var z = intDigits - len
+				for z > 0 {
+					sb.AppendByte(b'0')
+					z -= 1
+				}
+				sb.Append(".0")
+			}
+		} else {
+			sb.Append("0.")
+			var z = -exp10 - 1
+			for z > 0 {
+				sb.AppendByte(b'0')
+				z -= 1
+			}
+			sb.Append(digits)
+		}
+	} else {
+		sb.AppendByte(digits.ByteAt(0))
+		if len > 1 {
+			sb.AppendByte(b'.')
+			sb.Append(digits[1..len])
+		}
+		sb.AppendByte(b'e')
+		if exp10 < 0 {
+			sb.AppendByte(b'-')
+		} else {
+			sb.AppendByte(b'+')
+		}
+		let absExp = if exp10 < 0 { -exp10 } else { exp10 }
+		sb.Append(absExp.ToString())
+	}
+	sb.Build()
+}
+
+struct DecimalDigits {
+	digits: String
+	exp10: I64
+}
+
+fun DyadicToDecimalDigits(coeff: U64, exp2: I64) -> DecimalDigits {
+	let big = BigFromU64(coeff)
+	var k = 0
+	if exp2 >= 0 {
+		var rem = exp2
+		for rem >= 33 {
+			BigMulSmall(big, 8589934592u64)
+			rem -= 33
+		}
+		for rem > 0 {
+			BigMulSmall(big, 2u64)
+			rem -= 1
+		}
+	} else {
+		k = -exp2
+		var rem = k
+		for rem >= 14 {
+			BigMulSmall(big, 6103515625u64)
+			rem -= 14
+		}
+		for rem > 0 {
+			BigMulSmall(big, 5u64)
+			rem -= 1
+		}
+	}
+	let digits = BigToDecimalDigits(big)
+	let baseExp = digits.Len() - 1 - k
+	DecimalDigits{ digits: digits; exp10: baseExp }
+}
+
+fun CompareDecimalDigits(digitsA: String, expA: I64, digitsB: String, expB: I64) -> I64 {
+	if expA < expB { return -1 }
+	if expA > expB { return 1 }
+	let maxLen = if digitsA.Len() > digitsB.Len() { digitsA.Len() } else { digitsB.Len() }
+	var i = 0
+	for i < maxLen {
+		let a = if i < digitsA.Len() { digitsA.ByteAt(i) } else { b'0' }
+		let b = if i < digitsB.Len() { digitsB.ByteAt(i) } else { b'0' }
+		if a < b { return -1 }
+		if a > b { return 1 }
+		i += 1
+	}
+	0
+}
+
+// Exact pure-Lin IEEE-754 decomposition and decimal rounding keeps serialized floats deterministic across platforms.
+fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
+	let bits = FloatToBits(mag)
+	let expBits = (bits >> 52u64 & 0x7FFu64) as I64
+	let frac = bits & 0x000FFFFFFFFFFFFFu64
+	var mant = frac
+	var e2 = -1074
+	if expBits != 0 {
+		mant = frac | 0x0010000000000000u64
+		e2 = expBits - 1075
+	}
+	let exact = DyadicToDecimalDigits(mant, e2)
+	let digits = exact.digits
+	let baseExp = exact.exp10
+
+	// Compute the exact rounding interval once instead of reparsing each candidate.
+	let upper = DyadicToDecimalDigits(mant * 2u64 + 1u64, e2 - 1)
+	var lowerCoeff = mant * 2u64 - 1u64
+	var lowerExp = e2 - 1
+	if expBits > 1 && frac == 0u64 {
+		lowerCoeff = mant * 4u64 - 1u64
+		lowerExp = e2 - 2
+	}
+	let lower = DyadicToDecimalDigits(lowerCoeff, lowerExp)
+	let inclusive = mant & 1u64 == 0u64
+
+	var n = 1
+	for n <= 17 {
+		let rc = RoundedCoeff(digits, n)
+		let exp10 = baseExp + rc.expShift
+		let candDigits = TrimTrailingZeroChars(rc.coeff.ToString())
+		let cand = RenderDecimalFloat(candDigits, exp10, neg)
+		let cLow = CompareDecimalDigits(candDigits, exp10, lower.digits, lower.exp10)
+		let cUp = CompareDecimalDigits(candDigits, exp10, upper.digits, upper.exp10)
+		let inInterval = if inclusive { cLow >= 0 && cUp <= 0 } else { cLow > 0 && cUp < 0 }
+		if inInterval { return cand }
+		n += 1
+	}
+	RenderDecimalFloat(TrimTrailingZeroChars(digits), baseExp, neg)
+}
+
+fun FormatFloatLiteral(f: F64) -> String {
+	if f != f { return "nan" }
+	let posInf = 1.0 / 0.0
+	let negInf = -1.0 / 0.0
+	if f == posInf { return "inf" }
+	if f == negInf { return "-inf" }
+	if f == 0.0 {
+		let bits = FloatToBits(f)
+		if bits >> 63u64 != 0u64 { return "-0.0" }
+		return "0.0"
+	}
+	let neg = f < 0.0
+	let mag = if neg { -f } else { f }
+	ExactFormatFloat(mag, neg)
+}
+
+fun IsArrayOfTablesValue(v: Value) -> Bool {
+	match v {
+		.Array(items) => {
+			if items.Len() == 0 { return false }
+			for item in items {
+				match item {
+					.Table(_) => {}
+					_ => return false
+				}
+			}
+			true
+		}
+		_ => false
+	}
+}
+
+fun SortedKeys(m: Map[String, Value]) -> List[String] {
+	var ks = m.Keys()
+	ks.Sort()
+	ks
+}
+
+fun FormatInlineValue(v: Value) -> String ! String {
+	match v {
+		.Str(s) => FormatBasicString(s)
+		.Int(n) => .Ok(n.ToString())
+		.Float(f) => .Ok(FormatFloatLiteral(f))
+		.Bool(b) => .Ok(if b { "true" } else { "false" })
+		.Datetime(dt) => {
+			if !IsValidDatetime(dt) {
+				return .Err("toml: invalid datetime value '" + dt + "'")
+			}
+			.Ok(dt)
+		}
+		.Array(items) => {
+			let sb = StringBuilder.New()
+			sb.AppendByte(b'[')
+			var i = 0
+			for i < items.Len() {
+				if i > 0 {
+					sb.Append(", ")
+				}
+				let ev = try FormatInlineValue(items[i])
+				sb.Append(ev)
+				i += 1
+			}
+			sb.AppendByte(b']')
+			.Ok(sb.Build())
+		}
+		.Table(m) => {
+			let ks = SortedKeys(m)
+			if ks.Len() == 0 { return .Ok("{}") }
+			let sb = StringBuilder.New()
+			sb.Append("{ ")
+			var i = 0
+			for i < ks.Len() {
+				if i > 0 {
+					sb.Append(", ")
+				}
+				let k = ks[i]
+				let ek = try FormatKey(k)
+				sb.Append(ek)
+				sb.Append(" = ")
+				if let .Some(cv) = m.Get(k) {
+					let ev = try FormatInlineValue(cv)
+					sb.Append(ev)
+				}
+				i += 1
+			}
+			sb.Append(" }")
+			.Ok(sb.Build())
+		}
+	}
+}
+
+fun AppendChildPath(prefix: List[String], key: String) -> List[String] {
+	let next: List[String] = List[String].WithCapacity(prefix.Len() + 1)
+	for seg in prefix {
+		next.Push(seg)
+	}
+	next.Push(key)
+	next
+}
+
+fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[String], forceHeader: Bool, isArrayElem: Bool) -> Bool ! String {
+	let ks = SortedKeys(tbl)
+	let scalarKeys: List[String] = []
+	let subtableKeys: List[String] = []
+	let aotKeys: List[String] = []
+
+	for k in ks {
+		if let .Some(v) = tbl.Get(k) {
+			match v {
+				.Table(_) => subtableKeys.Push(k)
+				_ => {
+					if IsArrayOfTablesValue(v) {
+						aotKeys.Push(k)
+					} else {
+						scalarKeys.Push(k)
+					}
+				}
+			}
+		}
+	}
+
+	let needHeader = prefix.Len() > 0 && (forceHeader || scalarKeys.Len() > 0 || tbl.Len() == 0)
+	if needHeader {
+		if sb.Len() > 0 {
+			sb.AppendByte(b'\n')
+		}
+		let hdr = try FormatKeyPath(prefix)
+		if isArrayElem {
+			sb.Append("[[")
+			sb.Append(hdr)
+			sb.Append("]]\n")
+		} else {
+			sb.Append("[")
+			sb.Append(hdr)
+			sb.Append("]\n")
+		}
+	}
+
+	for k in scalarKeys {
+		if let .Some(v) = tbl.Get(k) {
+			let ek = try FormatKey(k)
+			let ev = try FormatInlineValue(v)
+			sb.Append(ek)
+			sb.Append(" = ")
+			sb.Append(ev)
+			sb.AppendByte(b'\n')
+		}
+	}
+
+	for k in subtableKeys {
+		if let .Some(v) = tbl.Get(k) {
+			if let .Table(subTbl) = v {
+				let childPath = AppendChildPath(prefix, k)
+				_ = try EmitTableSections(sb, subTbl, childPath, false, false)
+			}
+		}
+	}
+
+	for k in aotKeys {
+		if let .Some(v) = tbl.Get(k) {
+			if let .Array(items) = v {
+				let childPath = AppendChildPath(prefix, k)
+				for item in items {
+					if let .Table(elemTbl) = item {
+						_ = try EmitTableSections(sb, elemTbl, childPath, true, true)
+					}
+				}
+			}
+		}
+	}
+
+	.Ok(true)
+}
+
+/// Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
+pub fun FormatTable(tbl: Map[String, Value]) -> String ! String {
+	let sb = StringBuilder.WithCapacity(256)
+	let rootPrefix: List[String] = []
+	_ = try EmitTableSections(sb, tbl, rootPrefix, false, false)
+	.Ok(sb.Build())
+}
