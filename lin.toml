@@ -1,6 +1,6 @@
 [package]
 name = "toml"
-version = "0.1.7"
+version = "0.2.0"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin TOML v1.0 parser, document AST, path query helpers, and deterministic serializer."

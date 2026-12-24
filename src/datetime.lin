@@ -1,6 +1,6 @@
 import std.strings
 
-fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! String {
+fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! TomlError {
 	var idx = 0
 	var neg = false
 	if tok.ByteAt(0) == b'+' {
@@ -152,7 +152,7 @@ fun LooksLikeDatetimeCandidate(tok: String) -> Bool {
 	false
 }
 
-fun ClassifyAndParseScalar(tok: String, lineNum: I64) -> Value ! String {
+fun ClassifyAndParseScalar(tok: String, lineNum: I64) -> Value ! TomlError {
 	if tok.Len() == 0 { return .Err(FormatLineErr(lineNum, "expected value")) }
 	if tok == "true" { return .Ok(.Bool(true)) }
 	if tok == "false" { return .Ok(.Bool(false)) }
@@ -242,7 +242,7 @@ def Parser {
 		}
 	}
 
-	fun ConsumeNewline(var self) -> Bool ! String {
+	fun ConsumeNewline(var self) -> Bool ! TomlError {
 		if self.pos >= self.src.Len() { return .Ok(false) }
 		let b = self.src.ByteAt(self.pos)
 		if b == b'\n' {
@@ -261,7 +261,7 @@ def Parser {
 		.Ok(false)
 	}
 
-	fun SkipComment(var self) -> Bool ! String {
+	fun SkipComment(var self) -> Bool ! TomlError {
 		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'#' {
 			return .Ok(false)
 		}
@@ -283,7 +283,7 @@ def Parser {
 		.Ok(true)
 	}
 
-	fun SkipWsCommentsAndNewlines(var self) -> Bool ! String {
+	fun SkipWsCommentsAndNewlines(var self) -> Bool ! TomlError {
 		for self.pos < self.src.Len() {
 			self.SkipWs()
 			_ = try self.SkipComment()
@@ -293,7 +293,7 @@ def Parser {
 		.Ok(true)
 	}
 
-	fun ExpectEndOfStatement(var self) -> Bool ! String {
+	fun ExpectEndOfStatement(var self) -> Bool ! TomlError {
 		self.SkipWs()
 		_ = try self.SkipComment()
 		if self.pos >= self.src.Len() { return .Ok(true) }
@@ -304,7 +304,7 @@ def Parser {
 		.Ok(true)
 	}
 
-	fun ParseUnicodeEscape(var self, count: I64) -> Char ! String {
+	fun ParseUnicodeEscape(var self, count: I64) -> Char ! TomlError {
 		if self.pos + count > self.src.Len() {
 			return .Err(FormatLineErr(self.line, "incomplete Unicode escape sequence"))
 		}
@@ -328,7 +328,7 @@ def Parser {
 		}
 	}
 
-	fun AppendEscape(var self, sb: StringBuilder, allowLineCont: Bool) -> Bool ! String {
+	fun AppendEscape(var self, sb: StringBuilder, allowLineCont: Bool) -> Bool ! TomlError {
 		if self.pos >= self.src.Len() {
 			return .Err(FormatLineErr(self.line, "unterminated escape sequence"))
 		}
@@ -399,7 +399,7 @@ def Parser {
 		.Err(FormatLineErr(self.line, "invalid escape sequence in basic string"))
 	}
 
-	fun ParseBasicString(var self) -> String ! String {
+	fun ParseBasicString(var self) -> String ! TomlError {
 		let startLine = self.line
 		self.pos += 1 // '"'
 		let n = self.src.Len()

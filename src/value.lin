@@ -10,8 +10,10 @@ fun IsValidBareKey(k: String) -> Bool {
 	true
 }
 
-fun FormatBasicString(s: String) -> String ! String {
-	if !s.IsValidUtf8() { return .Err("toml: string contains invalid UTF-8") }
+fun FormatBasicString(s: String) -> String ! TomlError {
+	if !s.IsValidUtf8() {
+		return .Err(TomlError.New(.InvalidInput, "string contains invalid UTF-8"))
+	}
 	let hex = "0123456789ABCDEF"
 	let sb = StringBuilder.WithCapacity(s.Len() + 2)
 	sb.AppendByte(b'"')
@@ -56,12 +58,12 @@ fun FormatBasicString(s: String) -> String ! String {
 }
 
 /// Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
-pub fun FormatKey(k: String) -> String ! String {
+pub fun FormatKey(k: String) -> String ! TomlError {
 	if IsValidBareKey(k) { return .Ok(k) }
 	FormatBasicString(k)
 }
 
-fun FormatKeyPath(path: List[String]) -> String ! String {
+fun FormatKeyPath(path: List[String]) -> String ! TomlError {
 	var cap = path.Len()
 	for seg in path {
 		cap += seg.Len() + 2
@@ -382,7 +384,7 @@ fun SortedKeys(m: Map[String, Value]) -> List[String] {
 	ks
 }
 
-fun FormatInlineValue(v: Value) -> String ! String {
+fun FormatInlineValue(v: Value) -> String ! TomlError {
 	match v {
 		.Str(s) => FormatBasicString(s)
 		.Int(n) => .Ok(n.ToString())
@@ -390,7 +392,7 @@ fun FormatInlineValue(v: Value) -> String ! String {
 		.Bool(b) => .Ok(if b { "true" } else { "false" })
 		.Datetime(dt) => {
 			if !IsValidDatetime(dt) {
-				return .Err("toml: invalid datetime value '" + dt + "'")
+				return .Err(TomlError.New(.InvalidInput, "invalid datetime value '" + dt + "'"))
 			}
 			.Ok(dt)
 		}
@@ -444,7 +446,7 @@ fun AppendChildPath(prefix: List[String], key: String) -> List[String] {
 	next
 }
 
-fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[String], forceHeader: Bool, isArrayElem: Bool) -> Bool ! String {
+fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[String], forceHeader: Bool, isArrayElem: Bool) -> Bool ! TomlError {
 	let ks = SortedKeys(tbl)
 	let scalarKeys: List[String] = []
 	let subtableKeys: List[String] = []
@@ -519,7 +521,7 @@ fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[S
 }
 
 /// Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
-pub fun FormatTable(tbl: Map[String, Value]) -> String ! String {
+pub fun FormatTable(tbl: Map[String, Value]) -> String ! TomlError {
 	let sb = StringBuilder.WithCapacity(256)
 	let rootPrefix: List[String] = []
 	_ = try EmitTableSections(sb, tbl, rootPrefix, false, false)

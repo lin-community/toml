@@ -1,7 +1,7 @@
 import std.strings
 
 def Parser {
-	fun ParseMultilineBasicString(var self) -> String ! String {
+	fun ParseMultilineBasicString(var self) -> String ! TomlError {
 		let startLine = self.line
 		self.pos += 3 // '"""'
 		_ = try self.ConsumeNewline()
@@ -79,7 +79,7 @@ def Parser {
 		.Err(FormatLineErr(startLine, "unterminated multiline basic string"))
 	}
 
-	fun ParseLiteralString(var self) -> String ! String {
+	fun ParseLiteralString(var self) -> String ! TomlError {
 		let startLine = self.line
 		self.pos += 1 // '\''
 		let n = self.src.Len()
@@ -102,7 +102,7 @@ def Parser {
 		.Err(FormatLineErr(startLine, "unterminated literal string"))
 	}
 
-	fun ParseMultilineLiteralString(var self) -> String ! String {
+	fun ParseMultilineLiteralString(var self) -> String ! TomlError {
 		let startLine = self.line
 		self.pos += 3 // '''
 		_ = try self.ConsumeNewline()
@@ -171,7 +171,7 @@ def Parser {
 		.Err(FormatLineErr(startLine, "unterminated multiline literal string"))
 	}
 
-	fun ParseSimpleKey(var self) -> String ! String {
+	fun ParseSimpleKey(var self) -> String ! TomlError {
 		self.SkipWs()
 		if self.pos >= self.src.Len() {
 			return .Err(FormatLineErr(self.line, "expected key"))
@@ -199,7 +199,7 @@ def Parser {
 		.Err(FormatLineErr(self.line, "unexpected character in key"))
 	}
 
-	fun ParseDottedKey(var self) -> List[String] ! String {
+	fun ParseDottedKey(var self) -> List[String] ! TomlError {
 		let parts: List[String] = []
 		let first = try self.ParseSimpleKey()
 		parts.Push(first)
@@ -207,7 +207,7 @@ def Parser {
 			self.SkipWs()
 			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'.' {
 				if parts.Len() >= MAX_NESTING_DEPTH {
-					return .Err("toml: nesting depth exceeds limit")
+					return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 				}
 				self.pos += 1
 				let nextKey = try self.ParseSimpleKey()
@@ -234,7 +234,7 @@ def Parser {
 		}
 	}
 
-	fun ParseArray(var self, depth: I64) -> BuildVal ! String {
+	fun ParseArray(var self, depth: I64) -> BuildVal ! TomlError {
 		let startLine = self.line
 		self.pos += 1 // '['
 		let items: List[BuildVal] = []
@@ -268,9 +268,9 @@ def Parser {
 		.Err(FormatLineErr(startLine, "unterminated array"))
 	}
 
-	fun ParseInlineTable(var self, depth: I64) -> BuildVal ! String {
+	fun ParseInlineTable(var self, depth: I64) -> BuildVal ! TomlError {
 		if depth > MAX_NESTING_DEPTH {
-			return .Err("toml: nesting depth exceeds limit")
+			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 		}
 		let startLine = self.line
 		self.pos += 1 // '{'
@@ -318,9 +318,9 @@ def Parser {
 		.Err(FormatLineErr(startLine, "unterminated inline table"))
 	}
 
-	fun ParseValue(var self, depth: I64) -> BuildVal ! String {
+	fun ParseValue(var self, depth: I64) -> BuildVal ! TomlError {
 		if depth > MAX_NESTING_DEPTH {
-			return .Err("toml: nesting depth exceeds limit")
+			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 		}
 		self.SkipWs()
 		if self.pos >= self.src.Len() {
@@ -365,10 +365,10 @@ def Parser {
 		.Ok(.Leaf(scalar))
 	}
 
-	fun TraverseHeaderPrefix(var self, path: List[String], lineNum: I64) -> I64 ! String {
+	fun TraverseHeaderPrefix(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
 		let baseDepth = self.tables[0].depth
 		if baseDepth + path.Len() > MAX_NESTING_DEPTH {
-			return .Err("toml: nesting depth exceeds limit")
+			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 		}
 		var curTid = 0
 		var i = 0
@@ -410,7 +410,7 @@ def Parser {
 		.Ok(curTid)
 	}
 
-	fun OpenTableHeader(var self, path: List[String], lineNum: I64) -> I64 ! String {
+	fun OpenTableHeader(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
 		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
 		let target = path[path.Len() - 1]
 		var parentTbl = self.tables[parentTid]
@@ -441,7 +441,7 @@ def Parser {
 		}
 	}
 
-	fun OpenArrayOfTablesHeader(var self, path: List[String], lineNum: I64) -> I64 ! String {
+	fun OpenArrayOfTablesHeader(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
 		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
 		let target = path[path.Len() - 1]
 		var parentTbl = self.tables[parentTid]
@@ -470,10 +470,10 @@ def Parser {
 		}
 	}
 
-	fun InsertDottedKey(var self, baseTid: I64, scopeId: I64, path: List[String], val: BuildVal, lineNum: I64) -> Bool ! String {
+	fun InsertDottedKey(var self, baseTid: I64, scopeId: I64, path: List[String], val: BuildVal, lineNum: I64) -> Bool ! TomlError {
 		let baseDepth = self.tables[baseTid].depth
 		if baseDepth + path.Len() > MAX_NESTING_DEPTH {
-			return .Err("toml: nesting depth exceeds limit")
+			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 		}
 		var curTid = baseTid
 		var i = 0

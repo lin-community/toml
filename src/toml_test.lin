@@ -8,7 +8,7 @@ fun MustParse(t: ^testing.Test, src: String) -> Value {
 	match Parse(src) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("unexpected Parse error: " + e)
+			t.Fail("unexpected Parse error: " + e.ToString())
 			.Table([:])
 		}
 	}
@@ -29,7 +29,9 @@ fun ExpectParseErrLine(t: ^testing.Test, src: String, expectedLine: I64, label: 
 		.Ok(_) => t.Fail("expected Parse error for " + label)
 		.Err(e) => {
 			let needle = "line " + expectedLine.ToString() + ":"
-			t.Assert(e.Contains(needle), label + ": expected '" + needle + "' in error '" + e + "'")
+			let msg = e.ToString()
+			t.Equal(e.kind, TomlErrorKind.Parse)
+			t.Assert(msg.Contains(needle), label + ": expected '" + needle + "' in error '" + msg + "'")
 		}
 	}
 }
@@ -113,7 +115,7 @@ fun TestParseRealLinManifestAndQueries(t: ^testing.Test) {
 	let formatted = match Format(doc) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -332,7 +334,7 @@ fun TestNestedTablesInlineTablesAndArraysOfTables(t: ^testing.Test) {
 	let formatted = match doc.Format() {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -408,7 +410,7 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	let out1 = match Format(doc) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -431,21 +433,30 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	let out2 = match Format(doc2) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
 
 	t.Equal(out2, out1)
 
-	// Non-table root and invalid datetime value must return .Err
-	if let .Ok(_) = Format(.Int(42)) {
-		t.Fail("Format on non-table root should fail")
+	// Non-table root and invalid datetime value must return .Err(.InvalidInput)
+	match Format(.Int(42)) {
+		.Ok(_) => t.Fail("Format on non-table root should fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.InvalidInput)
+			t.Equal(e, TomlError.New(.InvalidInput, "top-level value to Format must be Value.Table"))
+			t.Assert(e.ToString().StartsWith("invalid_input: "), "ToString prefix mismatch: " + e.ToString())
+		}
 	}
 	let badTbl: Map[String, Value] = [:]
 	badTbl.Set("dt", .Datetime("not-a-date"))
-	if let .Ok(_) = Format(.Table(badTbl)) {
-		t.Fail("Format on invalid Datetime value should fail")
+	match Format(.Table(badTbl)) {
+		.Ok(_) => t.Fail("Format on invalid Datetime value should fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.InvalidInput)
+			t.Assert(e.ToString().StartsWith("invalid_input: "), "ToString prefix mismatch: " + e.ToString())
+		}
 	}
 }
 
@@ -455,7 +466,7 @@ fun TestEdgeCasesEofEmptyAndDirectAccessors(t: ^testing.Test) {
 	let emptyDoc = MustParse(t, "")
 	let emptyOut = match Format(emptyDoc) {
 		.Ok(s) => s
-		.Err(e) => e
+		.Err(e) => e.ToString()
 	}
 	t.Equal(emptyOut, "")
 	let commentOnly = MustParse(t, "   # only comment without newline")
@@ -465,7 +476,7 @@ fun TestEdgeCasesEofEmptyAndDirectAccessors(t: ^testing.Test) {
 	let tbl: Map[String, Value] = match ParseTable("answer = 42 # trailing comment at EOF") {
 		.Ok(m) => m
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			[:]
 		}
 	}
@@ -479,7 +490,7 @@ fun TestEdgeCasesEofEmptyAndDirectAccessors(t: ^testing.Test) {
 	}
 	let tblFormatted = match FormatTable(tbl) {
 		.Ok(s) => s
-		.Err(e) => e
+		.Err(e) => e.ToString()
 	}
 	t.Equal(tblFormatted, "answer = 42\n")
 
@@ -530,7 +541,7 @@ fun TestNestedArraysOfTablesMultilineTrimDatetimesUnderscoresAndDuplicateKeys(t:
 	let rt = match doc.Format() {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -586,7 +597,7 @@ fun TestFloatSerializationCrossPlatformRoundTrip(t: ^testing.Test) {
 	let out1 = match Format(doc) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -595,131 +606,11 @@ fun TestFloatSerializationCrossPlatformRoundTrip(t: ^testing.Test) {
 	let out2 = match Format(doc2) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
 	t.Equal(out2, out1, "float formatting must be deterministic and idempotent")
-}
-
-fun RepeatedDotted(segments: I64, name: String) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < segments {
-		if i > 0 {
-			sb.Append(".")
-		}
-		sb.Append(name)
-		i += 1
-	}
-	sb.Build()
-}
-
-fun BuildNestedInlineDotted(levels: I64, segments: I64) -> String {
-	let key = RepeatedDotted(segments, "a")
-	let sb = StringBuilder.New()
-	sb.Append("x = ")
-	var i = 0
-	for i < levels {
-		sb.Append("{")
-		sb.Append(key)
-		sb.Append(" = ")
-		i += 1
-	}
-	sb.Append("1")
-	i = 0
-	for i < levels {
-		sb.Append("}")
-		i += 1
-	}
-	sb.Append("\n")
-	sb.Build()
-}
-
-@Test
-fun TestTomlDottedKeyDepthLimit(t: ^testing.Test) {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < 200 {
-		if i > 0 {
-			sb.Append(".")
-		}
-		sb.Append("a")
-		i += 1
-	}
-	let dottedSrc = sb.Build() + " = 1\n"
-	match Parse(dottedSrc) {
-		.Ok(_) => t.Fail("expected 200-segment dotted key to fail")
-		.Err(e) => t.Equal(e, "toml: nesting depth exceeds limit")
-	}
-	let headerSrc = "[" + sb.Build() + "]\n"
-	match Parse(headerSrc) {
-		.Ok(_) => t.Fail("expected 200-segment table header to fail")
-		.Err(e) => t.Equal(e, "toml: nesting depth exceeds limit")
-	}
-
-	// 128 segments are allowed; 129 must fail.
-	let okSb = StringBuilder.New()
-	i = 0
-	for i < 128 {
-		if i > 0 {
-			okSb.Append(".")
-		}
-		okSb.Append("a")
-		i += 1
-	}
-	match Parse(okSb.Build() + " = 1\n") {
-		.Ok(_) => {}
-		.Err(e) => t.Fail("expected 128-segment dotted key to succeed: " + e)
-	}
-	let tooDeepSrc = "[" + okSb.Build() + ".a]\n"
-	match Parse(tooDeepSrc) {
-		.Ok(_) => t.Fail("expected 129-segment table header to fail")
-		.Err(e) => t.Equal(e, "toml: nesting depth exceeds limit")
-	}
-}
-
-@Test
-fun TestTomlCumulativeDepthBypassRejected(t: ^testing.Test) {
-	let a80 = RepeatedDotted(80, "a")
-	let b80 = RepeatedDotted(80, "b")
-	match Parse("[" + a80 + "]\n" + b80 + " = 1\n") {
-		.Ok(_) => t.Fail("expected 80-level header + 80-segment dotted key to fail")
-		.Err(e) => t.Equal(e, "toml: nesting depth exceeds limit")
-	}
-
-	// Exact cumulative boundary: 64-level header + 64-segment dotted key = 128 is allowed.
-	let a64 = RepeatedDotted(64, "a")
-	let b64 = RepeatedDotted(64, "b")
-	match Parse("[" + a64 + "]\n" + b64 + " = 1\n") {
-		.Ok(_) => {}
-		.Err(e) => t.Fail("expected cumulative depth 128 to succeed: " + e)
-	}
-
-	// 65-level header + 64-segment dotted key = 129 must fail.
-	let a65 = RepeatedDotted(65, "a")
-	match Parse("[" + a65 + "]\n" + b64 + " = 1\n") {
-		.Ok(_) => t.Fail("expected cumulative depth 129 to fail")
-		.Err(e) => t.Equal(e, "toml: nesting depth exceeds limit")
-	}
-
-	// Nested inline tables with dotted keys: 1 + 4 * 31 = 125 is allowed.
-	match Parse(BuildNestedInlineDotted(4, 31)) {
-		.Ok(_) => {}
-		.Err(e) => t.Fail("expected nested inline depth 125 to succeed: " + e)
-	}
-
-	// 1 + 4 * 32 = 129 must fail instead of bypassing via inline nesting.
-	match Parse(BuildNestedInlineDotted(4, 32)) {
-		.Ok(_) => t.Fail("expected nested inline + dotted depth 129 to fail")
-		.Err(e) => t.Equal(e, "toml: nesting depth exceeds limit")
-	}
-
-	// Deep inline nesting with dotted keys that previously stayed under the old inline-only counter.
-	match Parse(BuildNestedInlineDotted(40, 4)) {
-		.Ok(_) => t.Fail("expected 40-level inline + 4-segment dotted key to fail")
-		.Err(e) => t.Equal(e, "toml: nesting depth exceeds limit")
-	}
 }
 
 @Test
@@ -732,7 +623,7 @@ fun TestTomlExactFormatFloatMinNormalBoundary(t: ^testing.Test) {
 	let out = match Format(doc) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}

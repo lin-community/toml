@@ -1,0 +1,145 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun RepeatedDotted(segments: I64, name: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < segments {
+		if i > 0 {
+			sb.Append(".")
+		}
+		sb.Append(name)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun BuildNestedInlineDotted(levels: I64, segments: I64) -> String {
+	let key = RepeatedDotted(segments, "a")
+	let sb = StringBuilder.New()
+	sb.Append("x = ")
+	var i = 0
+	for i < levels {
+		sb.Append("{")
+		sb.Append(key)
+		sb.Append(" = ")
+		i += 1
+	}
+	sb.Append("1")
+	i = 0
+	for i < levels {
+		sb.Append("}")
+		i += 1
+	}
+	sb.Append("\n")
+	sb.Build()
+}
+
+@Test
+fun TestTomlDottedKeyDepthLimit(t: ^testing.Test) {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 200 {
+		if i > 0 {
+			sb.Append(".")
+		}
+		sb.Append("a")
+		i += 1
+	}
+	let dottedSrc = sb.Build() + " = 1\n"
+	match Parse(dottedSrc) {
+		.Ok(_) => t.Fail("expected 200-segment dotted key to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+	let headerSrc = "[" + sb.Build() + "]\n"
+	match Parse(headerSrc) {
+		.Ok(_) => t.Fail("expected 200-segment table header to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+
+	// 128 segments are allowed; 129 must fail.
+	let okSb = StringBuilder.New()
+	i = 0
+	for i < 128 {
+		if i > 0 {
+			okSb.Append(".")
+		}
+		okSb.Append("a")
+		i += 1
+	}
+	match Parse(okSb.Build() + " = 1\n") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected 128-segment dotted key to succeed: " + e.ToString())
+	}
+	let tooDeepSrc = "[" + okSb.Build() + ".a]\n"
+	match Parse(tooDeepSrc) {
+		.Ok(_) => t.Fail("expected 129-segment table header to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+}
+
+@Test
+fun TestTomlCumulativeDepthBypassRejected(t: ^testing.Test) {
+	let a80 = RepeatedDotted(80, "a")
+	let b80 = RepeatedDotted(80, "b")
+	match Parse("[" + a80 + "]\n" + b80 + " = 1\n") {
+		.Ok(_) => t.Fail("expected 80-level header + 80-segment dotted key to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+
+	// Exact cumulative boundary: 64-level header + 64-segment dotted key = 128 is allowed.
+	let a64 = RepeatedDotted(64, "a")
+	let b64 = RepeatedDotted(64, "b")
+	match Parse("[" + a64 + "]\n" + b64 + " = 1\n") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected cumulative depth 128 to succeed: " + e.ToString())
+	}
+
+	// 65-level header + 64-segment dotted key = 129 must fail.
+	let a65 = RepeatedDotted(65, "a")
+	match Parse("[" + a65 + "]\n" + b64 + " = 1\n") {
+		.Ok(_) => t.Fail("expected cumulative depth 129 to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+
+	// Nested inline tables with dotted keys: 1 + 4 * 31 = 125 is allowed.
+	match Parse(BuildNestedInlineDotted(4, 31)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected nested inline depth 125 to succeed: " + e.ToString())
+	}
+
+	// 1 + 4 * 32 = 129 must fail instead of bypassing via inline nesting.
+	match Parse(BuildNestedInlineDotted(4, 32)) {
+		.Ok(_) => t.Fail("expected nested inline + dotted depth 129 to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+
+	// Deep inline nesting with dotted keys that previously stayed under the old inline-only counter.
+	match Parse(BuildNestedInlineDotted(40, 4)) {
+		.Ok(_) => t.Fail("expected 40-level inline + 4-segment dotted key to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+}

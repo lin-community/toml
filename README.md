@@ -5,6 +5,7 @@ Pure-Lin TOML v1.0 parser, document AST, dotted-path query helpers, and determin
 ## Features
 
 - **Full TOML v1.0 parser (`Parse` & `ParseTable`)**:
+  - Returns structured `TomlError` (`kind: TomlErrorKind`, `message: String`, implementing `Eq` and `ToString`).
   - Strict no-trim scalar parsing: whitespace around keys/values/separators is accepted per TOML 1.0 (`k =  42  `), while illegal embedded whitespace, malformed integers/floats, duplicate keys, and excessive nesting depth (`> 128`) are rejected with 1-based line diagnostics.
   - Bare keys (`[A-Za-z0-9_-]`), quoted keys (`"..."`, `'...'`), and dotted keys (`a.b.c = 1`, `site."google.com" = true`).
   - Basic (`"..."`), multiline basic (`"""..."""` with leading-newline trimming and `\` line-continuation), literal (`'...'`), and multiline literal (`'''...'''`) strings with full `\uXXXX` / `\UXXXXXXXX` Unicode scalar validation.
@@ -22,7 +23,7 @@ Pure-Lin TOML v1.0 parser, document AST, dotted-path query helpers, and determin
 
 ```toml
 [dependencies]
-"lin-community/toml" = "0.1.5"
+"lin-community/toml" = "0.2.0"
 ```
 
 ```bash
@@ -41,7 +42,7 @@ name = "demo"
 version = "0.1.0"
 
 [dependencies]
-"lin-community/toml" = "0.1.5"
+"lin-community/toml" = "0.2.0"
 
 [[generators]]
 name = "bindgen"
@@ -50,7 +51,7 @@ phase = "pre"
 	let doc = match toml.Parse(src) {
 		.Ok(v) => v
 		.Err(err) => {
-			Println(err)
+			Println(err.ToString())
 			return 1
 		}
 	}

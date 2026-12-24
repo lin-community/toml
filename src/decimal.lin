@@ -117,11 +117,11 @@ fun ValidateDigitUnderscores(s: String, allowLeadingZero: Bool) -> Bool {
 	ValidateDigitUnderscoreRange(s, 0, s.Len(), allowLeadingZero)
 }
 
-fun FormatLineErr(lineNum: I64, msg: String) -> String {
-	"toml: line " + lineNum.ToString() + ": " + msg
+fun FormatLineErr(lineNum: I64, msg: String) -> TomlError {
+	TomlError.New(.Parse, "line " + lineNum.ToString() + ": " + msg)
 }
 
-fun ParseRadixInt(digits: String, base: I64, lineNum: I64) -> Value ! String {
+fun ParseRadixInt(digits: String, base: I64, lineNum: I64) -> Value ! TomlError {
 	if digits.Len() == 0 {
 		return .Err(FormatLineErr(lineNum, "missing digits after integer base prefix"))
 	}
@@ -167,7 +167,7 @@ fun ParseRadixInt(digits: String, base: I64, lineNum: I64) -> Value ! String {
 	.Ok(.Int(acc))
 }
 
-fun ParseDecimalInt(tok: String, lineNum: I64) -> Value ! String {
+fun ParseDecimalInt(tok: String, lineNum: I64) -> Value ! TomlError {
 	var start = 0
 	var neg = false
 	if tok.ByteAt(0) == b'+' {

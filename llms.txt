@@ -16,9 +16,16 @@
 ## Module `src`
 Pure-Lin TOML v1.0 parser, document AST, path query helpers, and deterministic serializer.
 - `pub fun IsValidDatetime(tok: String) -> Bool` — Returns `true` if `tok` is a valid TOML v1.0 RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, or Local Time.
-- `pub fun Format(val: Value) -> Result[String,String]` — Deterministically serializes a root `Value.Table` document into TOML v1.0 text (sorted scalar keys first, then `[subtables]` and `[[array_of_tables]]`).
-- `pub fun ParseTable(src: String) -> Result[Map[String,Value],String]` — Parses a TOML v1.0 document string into its root `Map[String, Value]` table.
-- `pub fun Parse(src: String) -> Result[Value,String]` — Parses a TOML v1.0 document string into a `Value.Table` AST node.
+- `pub enum TomlErrorKind { InvalidInput Parse LimitExceeded }` — Classification of errors produced while parsing or formatting TOML documents.
+- `pub fun TomlErrorKind.Eq(self, other: TomlErrorKind) -> Bool` — Returns `true` when both error kinds are identical.
+- `pub fun TomlErrorKind.ToString(self) -> String` — Returns a stable lowercase label for this error kind.
+- `pub struct TomlError { pub kind: TomlErrorKind pub message: String }` — Structured error returned by all fallible functions in `toml`.
+- `pub fun TomlError.New(kind: TomlErrorKind, message: String) -> TomlError` — Creates a new `TomlError` with the given classification and diagnostic message.
+- `pub fun TomlError.Eq(self, other: TomlError) -> Bool` — Returns `true` when both error kind and message are identical.
+- `pub fun TomlError.ToString(self) -> String` — Formats this error as `kind: message`.
+- `pub fun Format(val: Value) -> Result[String,TomlError]` — Deterministically serializes a root `Value.Table` document into TOML v1.0 text (sorted scalar keys first, then `[subtables]` and `[[array_of_tables]]`).
+- `pub fun ParseTable(src: String) -> Result[Map[String,Value],TomlError]` — Parses a TOML v1.0 document string into its root `Map[String, Value]` table.
+- `pub fun Parse(src: String) -> Result[Value,TomlError]` — Parses a TOML v1.0 document string into a `Value.Table` AST node.
 - `pub fun Value.TypeName(self) -> String` — Returns the TOML type name (`"string"`, `"integer"`, `"float"`, `"boolean"`, `"datetime"`, `"array"`, or `"table"`).
 - `pub fun Value.Equals(self, other: Value) -> Bool` — Deep structural equality check between two TOML `Value` trees (treats `NaN == NaN` as `true`).
 - `pub fun Value.Get(self, key: String) -> Option[Value]` — Looks up an exact single key `key` directly on a `Value.Table` (without splitting on `.`).
@@ -49,8 +56,8 @@ Pure-Lin TOML v1.0 parser, document AST, path query helpers, and deterministic s
 - `pub fun Value.GetDatetimeOr(self, dottedPath: String, fallback: String) -> String` — Resolves `dottedPath` and returns its datetime literal, or `fallback` if absent or not a datetime.
 - `pub fun Value.GetArray(self, dottedPath: String) -> Option[List[Value]]` — Resolves `dottedPath` and returns its `List[Value]` if it is `Value.Array`.
 - `pub fun Value.GetTable(self, dottedPath: String) -> Option[Map[String,Value]]` — Resolves `dottedPath` and returns its `Map[String, Value]` if it is `Value.Table`.
-- `pub fun Value.Format(self) -> Result[String,String]` — Deterministically serializes this `Value.Table` document into TOML v1.0 text.
+- `pub fun Value.Format(self) -> Result[String,TomlError]` — Deterministically serializes this `Value.Table` document into TOML v1.0 text.
 - `pub enum Value { Str(String) Int(I64) Float(F64) Bool(Bool) Datetime(String) Array(List[Value]) Table(Map[String,Value]) }` — A dynamically typed TOML v1.0 value.
-- `pub fun FormatKey(k: String) -> Result[String,String]` — Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
-- `pub fun FormatTable(tbl: Map[String,Value]) -> Result[String,String]` — Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
+- `pub fun FormatKey(k: String) -> Result[String,TomlError]` — Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
+- `pub fun FormatTable(tbl: Map[String,Value]) -> Result[String,TomlError]` — Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
 

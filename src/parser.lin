@@ -34,7 +34,7 @@ def Parser {
 		out
 	}
 
-	fun ParseDocument(var self) -> Map[String, Value] ! String {
+	fun ParseDocument(var self) -> Map[String, Value] ! TomlError {
 		var currentTid = 0
 		var currentScopeId = 0
 		for self.pos < self.src.Len() {
@@ -84,14 +84,16 @@ def Parser {
 }
 
 /// Parses a TOML v1.0 document string into its root `Map[String, Value]` table.
-pub fun ParseTable(src: String) -> Map[String, Value] ! String {
-	if !src.IsValidUtf8() { return .Err("toml: line 1: input is not valid UTF-8") }
+pub fun ParseTable(src: String) -> Map[String, Value] ! TomlError {
+	if !src.IsValidUtf8() {
+		return .Err(TomlError.New(.InvalidInput, "line 1: input is not valid UTF-8"))
+	}
 	var p = Parser.New(src)
 	p.ParseDocument()
 }
 
 /// Parses a TOML v1.0 document string into a `Value.Table` AST node.
-pub fun Parse(src: String) -> Value ! String {
+pub fun Parse(src: String) -> Value ! TomlError {
 	let tbl = try ParseTable(src)
 	.Ok(.Table(tbl))
 }
@@ -516,7 +518,7 @@ def Value {
 
 	/// Deterministically serializes this `Value.Table` document into TOML v1.0 text.
 
-	pub fun Format(self) -> String ! String {
+	pub fun Format(self) -> String ! TomlError {
 		Format(self)
 	}
 }

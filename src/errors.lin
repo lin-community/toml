@@ -1,0 +1,66 @@
+// Structured error types returned by fallible `toml` operations.
+
+/// Classification of errors produced while parsing or formatting TOML documents.
+pub enum TomlErrorKind {
+	InvalidInput
+	Parse
+	LimitExceeded
+}
+
+def TomlErrorKind: Eq {
+	/// Returns `true` when both error kinds are identical.
+	pub fun Eq(self, other: TomlErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.Parse => match other {
+				.Parse => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+		}
+	}
+}
+
+def TomlErrorKind: ToString {
+	/// Returns a stable lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.Parse => "parse"
+			.LimitExceeded => "limit_exceeded"
+		}
+	}
+}
+
+/// Structured error returned by all fallible functions in `toml`.
+pub struct TomlError {
+	pub kind: TomlErrorKind
+	pub message: String
+}
+
+def TomlError {
+	/// Creates a new `TomlError` with the given classification and diagnostic message.
+	pub fun New(kind: TomlErrorKind, message: String) -> TomlError {
+		TomlError{ kind: kind; message: message }
+	}
+}
+
+def TomlError: Eq {
+	/// Returns `true` when both error kind and message are identical.
+	pub fun Eq(self, other: TomlError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+}
+
+def TomlError: ToString {
+	/// Formats this error as `kind: message`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
