@@ -173,30 +173,37 @@ def Parser {
 
 	fun ParseSimpleKey(var self) -> String ! TomlError {
 		self.SkipWs()
-		if self.pos >= self.src.Len() {
+		let s = self.src
+		let n = s.Len()
+		if self.pos >= n {
 			return .Err(FormatLineErr(self.line, "expected key"))
 		}
-		let b = self.src.ByteAt(self.pos)
+		let b = s.ByteAt(self.pos)
 		if b == b'"' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' &&
-					self.src.ByteAt(self.pos + 2) == b'"' {
+			if n - self.pos >= 3 && s.ByteAt(self.pos + 1) == b'"' && s.ByteAt(self.pos + 2) == b'"' {
 				return .Err(FormatLineErr(self.line, "multiline basic strings are not allowed as keys"))
 			}
 			return self.ParseBasicString()
 		}
 		if b == b'\'' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' &&
-					self.src.ByteAt(self.pos + 2) == b'\'' {
+			if n - self.pos >= 3 && s.ByteAt(self.pos + 1) == b'\'' && s.ByteAt(self.pos + 2) == b'\'' {
 				return .Err(FormatLineErr(self.line, "multiline literal strings are not allowed as keys"))
 			}
 			return self.ParseLiteralString()
 		}
 		if IsBareKeyChar(b) {
 			let start = self.pos
-			for self.pos < self.src.Len() && IsBareKeyChar(self.src.ByteAt(self.pos)) {
-				self.pos += 1
+			var p = start
+			fixed (s) {
+				unsafe {
+					let sp = s.AsPtr()
+					for p < n && IsBareKeyChar(*(sp + p)) {
+						p += 1
+					}
+				}
 			}
-			return .Ok(self.src[start..self.pos])
+			self.pos = p
+			return .Ok(s[start..p])
 		}
 		.Err(FormatLineErr(self.line, "unexpected character in key"))
 	}
@@ -356,22 +363,35 @@ def Parser {
 
 		let tokLine = self.line
 		let start = self.pos
-		for self.pos < self.src.Len() && !IsValueDelim(self.src.ByteAt(self.pos)) {
-			self.pos += 1
-		}
-		let firstPartLen = self.pos - start
-		if firstPartLen == 10 && self.src.ByteAt(start + 4) == b'-' && self.src.ByteAt(start + 7) == b'-' {
-			if self.pos + 3 < self.src.Len() && self.src.ByteAt(self.pos) == b' ' &&
-					IsAsciiDigit(self.src.ByteAt(self.pos + 1)) &&
-					IsAsciiDigit(self.src.ByteAt(self.pos + 2)) &&
-					self.src.ByteAt(self.pos + 3) == b':' {
-				self.pos += 1
-				for self.pos < self.src.Len() && !IsValueDelim(self.src.ByteAt(self.pos)) {
-					self.pos += 1
+		let s = self.src
+		let n = s.Len()
+		var p = start
+		fixed (s) {
+			unsafe {
+				let sp = s.AsPtr()
+				for p < n && !IsValueDelim(*(sp + p)) {
+					p += 1
 				}
 			}
 		}
-		let tok = self.src[start..self.pos]
+		self.pos = p
+		let firstPartLen = p - start
+		if firstPartLen == 10 && s.ByteAt(start + 4) == b'-' && s.ByteAt(start + 7) == b'-' {
+			if n - p >= 4 && s.ByteAt(p) == b' ' && IsAsciiDigit(s.ByteAt(p + 1)) &&
+					IsAsciiDigit(s.ByteAt(p + 2)) && s.ByteAt(p + 3) == b':' {
+				p += 1
+				fixed (s) {
+					unsafe {
+						let sp = s.AsPtr()
+						for p < n && !IsValueDelim(*(sp + p)) {
+							p += 1
+						}
+					}
+				}
+				self.pos = p
+			}
+		}
+		let tok = s[start..self.pos]
 		let scalar = try ClassifyAndParseScalar(tok, tokLine)
 		.Ok(.Leaf(scalar))
 	}

@@ -140,25 +140,41 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! TomlError {
 	.Ok(.Float(BitsToFloat(bits)))
 }
 
-fun LooksLikeDatetimeCandidate(tok: String) -> Bool {
-	if tok.Contains(":") {
-		return true
-	}
-	if tok.Len() >= 5 && IsAsciiDigit(tok.ByteAt(0)) {
-		if let .Some(dash) = tok.IndexOf("-") {
-			if dash > 0 {
-				let prev = tok.ByteAt(dash - 1)
-				if prev != b'e' && prev != b'E' {
-					return true
+@NoGC
+fun ClassifyAndParseScalarFastScan(tok: String) -> I64 {
+	// Bitmask: 1=colon, 2=dash-not-after-e, 4=dot, 8=exp(e/E)
+	var flags: I64 = 0
+	let n = tok.Len()
+	fixed (tok) {
+		unsafe {
+			let tp = tok.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(tp + i)
+				if b == b':' {
+					flags = flags | 1
+				} else if b == b'-' {
+					if i > 0 {
+						let prev = *(tp + i - 1)
+						if prev != b'e' && prev != b'E' {
+							flags = flags | 2
+						}
+					}
+				} else if b == b'.' {
+					flags = flags | 4
+				} else if b == b'e' || b == b'E' {
+					flags = flags | 8
 				}
+				i += 1
 			}
 		}
 	}
-	false
+	flags
 }
 
 fun ClassifyAndParseScalar(tok: String, lineNum: I64) -> Value ! TomlError {
-	if tok.Len() == 0 {
+	let n = tok.Len()
+	if n == 0 {
 		return .Err(FormatLineErr(lineNum, "expected value"))
 	}
 	if tok == "true" {
@@ -177,24 +193,30 @@ fun ClassifyAndParseScalar(tok: String, lineNum: I64) -> Value ! TomlError {
 		return .Ok(.Float(0.0 / 0.0))
 	}
 
-	if LooksLikeDatetimeCandidate(tok) {
+	let b0 = tok.ByteAt(0)
+	if b0 == b'0' && n >= 2 {
+		let b1 = tok.ByteAt(1)
+		if b1 == b'x' {
+			return ParseRadixInt(tok[2..n], 16, lineNum)
+		}
+		if b1 == b'o' {
+			return ParseRadixInt(tok[2..n], 8, lineNum)
+		}
+		if b1 == b'b' {
+			return ParseRadixInt(tok[2..n], 2, lineNum)
+		}
+	}
+
+	let flags = ClassifyAndParseScalarFastScan(tok)
+	let isDatetimeCand = (flags & 1) != 0 || (n >= 5 && IsAsciiDigit(b0) && (flags & 2) != 0)
+	if isDatetimeCand {
 		if IsValidDatetime(tok) {
 			return .Ok(.Datetime(tok))
 		}
 		return .Err(FormatLineErr(lineNum, "invalid datetime literal '" + tok + "'"))
 	}
 
-	if tok.StartsWith("0x") {
-		return ParseRadixInt(tok[2..tok.Len()], 16, lineNum)
-	}
-	if tok.StartsWith("0o") {
-		return ParseRadixInt(tok[2..tok.Len()], 8, lineNum)
-	}
-	if tok.StartsWith("0b") {
-		return ParseRadixInt(tok[2..tok.Len()], 2, lineNum)
-	}
-
-	if tok.Contains(".") || tok.Contains("e") || tok.Contains("E") {
+	if (flags & 12) != 0 {
 		return ParseTomlFloat(tok, lineNum)
 	}
 	ParseDecimalInt(tok, lineNum)
@@ -235,8 +257,8 @@ def Parser {
 				src.ByteAt(1) == UTF8_BOM_1 && src.ByteAt(2) == UTF8_BOM_2 {
 			startPos = UTF8_BOM_LEN
 		}
-		let tbls: List[BuildTable] = []
-		let rootEntries: Map[String, BuildVal] = [:]
+		let tbls: List[BuildTable] = List[BuildTable].WithCapacity(16)
+		let rootEntries: Map[String, BuildVal] = Map[String, BuildVal].WithCapacity(8)
 		tbls.Push(BuildTable{ state: .ExplicitHeader; entries: rootEntries; depth: 0 })
 		Parser{
 			src: src
@@ -255,15 +277,28 @@ def Parser {
 
 	fun NewTable(var self, st: TableState, depth: I64) -> I64 {
 		let id = self.tables.Len()
-		let empty: Map[String, BuildVal] = [:]
+		let empty: Map[String, BuildVal] = Map[String, BuildVal].WithCapacity(4)
 		self.tables.Push(BuildTable{ state: st; entries: empty; depth: depth })
 		id
 	}
 
 	fun SkipWs(var self) {
-		for self.pos < self.src.Len() && IsTomlWs(self.src.ByteAt(self.pos)) {
-			self.pos += 1
+		let s = self.src
+		let n = s.Len()
+		var p = self.pos
+		fixed (s) {
+			unsafe {
+				let sp = s.AsPtr()
+				for p < n {
+					let b = *(sp + p)
+					if b != b' ' && b != b'\t' {
+						break
+					}
+					p += 1
+				}
+			}
 		}
+		self.pos = p
 	}
 
 	fun ConsumeNewline(var self) -> Bool ! TomlError {
@@ -436,28 +471,36 @@ def Parser {
 	fun ParseBasicString(var self) -> String ! TomlError {
 		let startLine = self.line
 		self.pos += 1 // '"'
-		let n = self.src.Len()
+		let s = self.src
+		let n = s.Len()
 		let contentStart = self.pos
 		// Fast path: unescaped single-line strings are returned as zero-copy slices.
 		var scan = contentStart
-		for scan < n {
-			let b = self.src.ByteAt(scan)
-			if b == b'"' {
-				self.pos = scan + 1
-				return .Ok(self.src[contentStart..scan])
+		var needSlow = false
+		fixed (s) {
+			unsafe {
+				let sp = s.AsPtr()
+				for scan < n {
+					let b = *(sp + scan)
+					if b == b'"' {
+						self.pos = scan + 1
+						return .Ok(s[contentStart..scan])
+					}
+					if b == b'\\' {
+						needSlow = true
+						break
+					}
+					if b == b'\n' || b == b'\r' {
+						return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
+					}
+					if IsDisallowedSingleLineCtrl(b) {
+						return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
+					}
+					scan += 1
+				}
 			}
-			if b == b'\\' {
-				break
-			}
-			if b == b'\n' || b == b'\r' {
-				return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
-			}
-			if IsDisallowedSingleLineCtrl(b) {
-				return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
-			}
-			scan += 1
 		}
-		if scan >= n {
+		if !needSlow {
 			return .Err(FormatLineErr(startLine, "unterminated basic string"))
 		}
 		let sb = StringBuilder.WithCapacity(scan - contentStart + 16)

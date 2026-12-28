@@ -1,9 +1,11 @@
 import std.strings
 
+@NoGC
 fun IsValueDelim(b: U8) -> Bool {
 	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'#' || b == b',' || b == b']' || b == b'}'
 }
 
+@NoGC
 fun HexVal(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' {
 		return (b - b'0') as I64
@@ -17,6 +19,7 @@ fun HexVal(b: U8) -> I64 {
 	-1
 }
 
+@NoGC
 fun DaysInMonth(year: I64, month: I64) -> I64 {
 	if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
 		return 31
@@ -31,8 +34,9 @@ fun DaysInMonth(year: I64, month: I64) -> I64 {
 	0
 }
 
+@NoGC
 fun ParseFixedDigits(s: String, start: I64, count: I64) -> I64 {
-	if start + count > s.Len() {
+	if start < 0 || count > s.Len() - start {
 		return -1
 	}
 	var acc: I64 = 0
@@ -48,6 +52,7 @@ fun ParseFixedDigits(s: String, start: I64, count: I64) -> I64 {
 	acc
 }
 
+@NoGC
 fun ParseTimeComponent(s: String, start: I64) -> I64 {
 	if start + 8 > s.Len() {
 		return -1
@@ -76,6 +81,7 @@ fun ParseTimeComponent(s: String, start: I64) -> I64 {
 }
 
 /// Returns `true` if `tok` is a valid TOML v1.0 RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, or Local Time.
+@NoGC
 pub fun IsValidDatetime(tok: String) -> Bool {
 	if tok.Len() >= 8 && tok.ByteAt(2) == b':' {
 		let endIdx = ParseTimeComponent(tok, 0)
@@ -128,6 +134,7 @@ pub fun IsValidDatetime(tok: String) -> Bool {
 	false
 }
 
+@NoGC
 fun ValidateDigitUnderscoreRange(s: String, start: I64, end: I64, allowLeadingZero: Bool) -> Bool {
 	if start >= end {
 		return false
@@ -256,6 +263,7 @@ fun ParseDecimalInt(tok: String, lineNum: I64) -> Value ! TomlError {
 	.Ok(.Int(0 - acc as I64))
 }
 
+@NoGC
 fun BitsToFloat(bits: U64) -> F64 {
 	// SAFETY: identical-size stack IEEE-754 bit reinterpretation (F64 <-> U64).
 	unsafe {
