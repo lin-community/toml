@@ -1,7 +1,7 @@
 import toml
 
 pub fun Main() -> I64 {
-	match toml.Parse("[app]\nname = \"lin\"\nport = 8080\n") {
+	match toml.Parse(#"[app]\#nname = "lin"\#nport = 8080\#n"#) {
 		.Ok(_) => Println("toml parsed ok")
 		.Err(e) => {
 			Println("error: " + e.ToString())

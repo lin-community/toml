@@ -81,7 +81,8 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! TomlError {
 		intEnd = dotPos
 		fracStart = dotPos + 1
 		fracEnd = mantEnd
-		if !ValidateDigitUnderscoreRange(tok, mantStart, intEnd, false) || !ValidateDigitUnderscoreRange(tok, fracStart, fracEnd, true) {
+		if !ValidateDigitUnderscoreRange(tok, mantStart, intEnd, false) ||
+				!ValidateDigitUnderscoreRange(tok, fracStart, fracEnd, true) {
 			return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
 		}
 	} else {
@@ -140,12 +141,16 @@ fun ParseTomlFloat(tok: String, lineNum: I64) -> Value ! TomlError {
 }
 
 fun LooksLikeDatetimeCandidate(tok: String) -> Bool {
-	if tok.Contains(":") { return true }
+	if tok.Contains(":") {
+		return true
+	}
 	if tok.Len() >= 5 && IsAsciiDigit(tok.ByteAt(0)) {
 		if let .Some(dash) = tok.IndexOf("-") {
 			if dash > 0 {
 				let prev = tok.ByteAt(dash - 1)
-				if prev != b'e' && prev != b'E' { return true }
+				if prev != b'e' && prev != b'E' {
+					return true
+				}
 			}
 		}
 	}
@@ -153,23 +158,41 @@ fun LooksLikeDatetimeCandidate(tok: String) -> Bool {
 }
 
 fun ClassifyAndParseScalar(tok: String, lineNum: I64) -> Value ! TomlError {
-	if tok.Len() == 0 { return .Err(FormatLineErr(lineNum, "expected value")) }
-	if tok == "true" { return .Ok(.Bool(true)) }
-	if tok == "false" { return .Ok(.Bool(false)) }
-	if tok == "inf" || tok == "+inf" { return .Ok(.Float(1.0 / 0.0)) }
-	if tok == "-inf" { return .Ok(.Float(-1.0 / 0.0)) }
+	if tok.Len() == 0 {
+		return .Err(FormatLineErr(lineNum, "expected value"))
+	}
+	if tok == "true" {
+		return .Ok(.Bool(true))
+	}
+	if tok == "false" {
+		return .Ok(.Bool(false))
+	}
+	if tok == "inf" || tok == "+inf" {
+		return .Ok(.Float(1.0 / 0.0))
+	}
+	if tok == "-inf" {
+		return .Ok(.Float(-1.0 / 0.0))
+	}
 	if tok == "nan" || tok == "+nan" || tok == "-nan" {
 		return .Ok(.Float(0.0 / 0.0))
 	}
 
 	if LooksLikeDatetimeCandidate(tok) {
-		if IsValidDatetime(tok) { return .Ok(.Datetime(tok)) }
+		if IsValidDatetime(tok) {
+			return .Ok(.Datetime(tok))
+		}
 		return .Err(FormatLineErr(lineNum, "invalid datetime literal '" + tok + "'"))
 	}
 
-	if tok.StartsWith("0x") { return ParseRadixInt(tok[2..tok.Len()], 16, lineNum) }
-	if tok.StartsWith("0o") { return ParseRadixInt(tok[2..tok.Len()], 8, lineNum) }
-	if tok.StartsWith("0b") { return ParseRadixInt(tok[2..tok.Len()], 2, lineNum) }
+	if tok.StartsWith("0x") {
+		return ParseRadixInt(tok[2..tok.Len()], 16, lineNum)
+	}
+	if tok.StartsWith("0o") {
+		return ParseRadixInt(tok[2..tok.Len()], 8, lineNum)
+	}
+	if tok.StartsWith("0b") {
+		return ParseRadixInt(tok[2..tok.Len()], 2, lineNum)
+	}
 
 	if tok.Contains(".") || tok.Contains("e") || tok.Contains("E") {
 		return ParseTomlFloat(tok, lineNum)
@@ -208,7 +231,8 @@ struct Parser {
 def Parser {
 	fun New(src: String) -> Parser {
 		var startPos = 0
-		if src.Len() >= UTF8_BOM_LEN && src.ByteAt(0) == UTF8_BOM_0 && src.ByteAt(1) == UTF8_BOM_1 && src.ByteAt(2) == UTF8_BOM_2 {
+		if src.Len() >= UTF8_BOM_LEN && src.ByteAt(0) == UTF8_BOM_0 &&
+				src.ByteAt(1) == UTF8_BOM_1 && src.ByteAt(2) == UTF8_BOM_2 {
 			startPos = UTF8_BOM_LEN
 		}
 		let tbls: List[BuildTable] = []
@@ -243,7 +267,9 @@ def Parser {
 	}
 
 	fun ConsumeNewline(var self) -> Bool ! TomlError {
-		if self.pos >= self.src.Len() { return .Ok(false) }
+		if self.pos >= self.src.Len() {
+			return .Ok(false)
+		}
 		let b = self.src.ByteAt(self.pos)
 		if b == b'\n' {
 			self.pos += 1
@@ -256,7 +282,7 @@ def Parser {
 				self.line += 1
 				return .Ok(true)
 			}
-			return .Err(FormatLineErr(self.line, "bare carriage return '\\r' without '\\n'"))
+			return .Err(FormatLineErr(self.line, #"bare carriage return '\r' without '\n'"#))
 		}
 		.Ok(false)
 	}
@@ -268,7 +294,9 @@ def Parser {
 		self.pos += 1
 		for self.pos < self.src.Len() {
 			let b = self.src.ByteAt(self.pos)
-			if b == b'\n' { break }
+			if b == b'\n' {
+				break
+			}
 			if b == b'\r' {
 				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\n' {
 					break
@@ -288,7 +316,9 @@ def Parser {
 			self.SkipWs()
 			_ = try self.SkipComment()
 			let hadNl = try self.ConsumeNewline()
-			if !hadNl { break }
+			if !hadNl {
+				break
+			}
 		}
 		.Ok(true)
 	}
@@ -296,7 +326,9 @@ def Parser {
 	fun ExpectEndOfStatement(var self) -> Bool ! TomlError {
 		self.SkipWs()
 		_ = try self.SkipComment()
-		if self.pos >= self.src.Len() { return .Ok(true) }
+		if self.pos >= self.src.Len() {
+			return .Ok(true)
+		}
 		let hadNl = try self.ConsumeNewline()
 		if !hadNl {
 			return .Err(FormatLineErr(self.line, "expected newline or end of file after statement"))
@@ -315,7 +347,7 @@ def Parser {
 			if hv < 0 {
 				return .Err(FormatLineErr(self.line, "invalid hex digit in Unicode escape"))
 			}
-			code = code << 4 | hv
+			code = (code << 4) | hv
 			i += 1
 		}
 		self.pos += count
@@ -391,7 +423,9 @@ def Parser {
 					self.pos += 1
 				} else {
 					let moreNl = try self.ConsumeNewline()
-					if !moreNl { break }
+					if !moreNl {
+						break
+					}
 				}
 			}
 			return .Ok(true)
@@ -412,7 +446,9 @@ def Parser {
 				self.pos = scan + 1
 				return .Ok(self.src[contentStart..scan])
 			}
-			if b == b'\\' { break }
+			if b == b'\\' {
+				break
+			}
 			if b == b'\n' || b == b'\r' {
 				return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
 			}

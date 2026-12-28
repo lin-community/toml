@@ -88,7 +88,7 @@ fun TestParseRealLinManifestAndQueries(t: ^testing.Test) {
 	t.Equal(doc.GetBoolOr("package.unsafe", true), false)
 	t.Equal(doc.GetStringOr("package.missing", "fallback"), "fallback")
 
-	t.Equal(doc.GetStringOr("dependencies.\"lin-community/url\"", ""), "0.1.0")
+	t.Equal(doc.GetStringOr(#"dependencies."lin-community/url""#, ""), "0.1.0")
 	t.Equal(doc.GetStringOr("dependencies.bob_log.pkg", ""), "bob/log")
 	t.Equal(doc.GetStringOr("dependencies.bob_log.version", ""), "^2.0.0")
 	t.Equal(doc.GetStringOr("target.windows.dependencies.winapi", ""), "./vendor/winapi")
@@ -127,16 +127,22 @@ fun TestParseRealLinManifestAndQueries(t: ^testing.Test) {
 fun TestAllStringTypesAndBom(t: ^testing.Test) {
 	// Include UTF-8 BOM at byte 0
 	let bom = "﻿"
-	let src = bom + "basic = \"line1\\nline2\\t\\\"quoted\\\"\\\\slash\\b\\f\\r\\u03B1\\U0001F680\"\n" + "ml_basic = \"\"\"\nRoses are red\r\nViolets are blue\"\"\"\n" + "ml_cont = \"\"\"\nThe quick brown \\\n\n  \t fox jumps over \\\r\n    the lazy dog.\"\"\"\n" + "ml_quotes = \"\"\"Here are two quotes: \"\" and trailing: \"\"\"\"\"  # 5 closing quotes -> 2 trailing quotes\n" + "ml_empty = \"\"\"\"\"\"\n" + "lit = 'C:\\Users\\nodejs\\templates\\t\\n'\n" + "ml_lit = '''\nFirst line\\\n  still literal\\n'''\n" + "ml_lit_quotes = '''quote: '''''\n"
+	let src = bom + #"basic = "line1\nline2\t\"quoted\"\\slash\b\f\r\u03B1\U0001F680"\#n"# +
+		"ml_basic = \"\"\"\nRoses are red\r\nViolets are blue\"\"\"\n" +
+		"ml_cont = \"\"\"\nThe quick brown \\\n\n  \t fox jumps over \\\r\n    the lazy dog.\"\"\"\n" +
+		#"ml_quotes = """Here are two quotes: "" and trailing: """""  # 5 closing quotes -> 2 trailing quotes\#n"# +
+		#"ml_empty = """"""\#n"# + #"lit = 'C:\Users\nodejs\templates\t\n'\#n"# +
+		#"ml_lit = '''\#nFirst line\\#n  still literal\n'''\#n"# +
+		"ml_lit_quotes = '''quote: '''''\n"
 
 	let doc = MustParse(t, src)
 	t.Equal(doc.GetStringOr("basic", ""), "line1\nline2\t\"quoted\"\\slash\x08\x0C\rα🚀")
 	t.Equal(doc.GetStringOr("ml_basic", ""), "Roses are red\nViolets are blue")
 	t.Equal(doc.GetStringOr("ml_cont", ""), "The quick brown fox jumps over the lazy dog.")
-	t.Equal(doc.GetStringOr("ml_quotes", ""), "Here are two quotes: \"\" and trailing: \"\"")
+	t.Equal(doc.GetStringOr("ml_quotes", ""), #"Here are two quotes: "" and trailing: """#)
 	t.Equal(doc.GetStringOr("ml_empty", "nonempty"), "")
-	t.Equal(doc.GetStringOr("lit", ""), "C:\\Users\\nodejs\\templates\\t\\n")
-	t.Equal(doc.GetStringOr("ml_lit", ""), "First line\\\n  still literal\\n")
+	t.Equal(doc.GetStringOr("lit", ""), #"C:\Users\nodejs\templates\t\n"#)
+	t.Equal(doc.GetStringOr("ml_lit", ""), #"First line\\#n  still literal\n"#)
 	t.Equal(doc.GetStringOr("ml_lit_quotes", ""), "quote: ''")
 }
 
@@ -163,7 +169,7 @@ fun TestKeysBareQuotedAndDotted(t: ^testing.Test) {
 	t.Equal(doc.GetStringOr("true", ""), "bool-bare")
 	t.Equal(doc.GetStringOr("", ""), "empty-basic")
 	t.Equal(doc.GetStringOr("sub.''", ""), "empty-literal")
-	t.Equal(doc.GetBoolOr("sub.site.\"google.com\"", false), true)
+	t.Equal(doc.GetBoolOr(#"sub.site."google.com""#, false), true)
 	t.Equal(doc.GetIntOr("sub.a.b.'c.d'", 0), 42)
 	t.Equal(doc.GetStringOr("sub.3.14159", ""), "pi")
 }
@@ -374,9 +380,9 @@ fun TestConflictsAndInvalidSyntaxWithLineNumbers(t: ^testing.Test) {
 	ExpectParseErrLine(t, "x = 5.\n", 1, "missing fractional digit after dot")
 	ExpectParseErrLine(t, "x = INF\n", 1, "uppercase INF")
 	ExpectParseErrLine(t, "\"\"\"k\"\"\" = 1\n", 1, "multiline string as key")
-	ExpectParseErrLine(t, "s = \"\\a\"\n", 1, "invalid \\a escape")
-	ExpectParseErrLine(t, "s = \"\\/\"\n", 1, "invalid \\/ escape in TOML")
-	ExpectParseErrLine(t, "s = \"\\uD800\"\n", 1, "UTF-16 surrogate escape")
+	ExpectParseErrLine(t, #"s = "\a"\#n"#, 1, "invalid \\a escape")
+	ExpectParseErrLine(t, #"s = "\/"\#n"#, 1, "invalid \\/ escape in TOML")
+	ExpectParseErrLine(t, #"s = "\uD800"\#n"#, 1, "UTF-16 surrogate escape")
 	ExpectParseErrLine(t, "a = 1 b = 2\n", 1, "multiple statements on one line")
 	ExpectParseErrLine(t, "d = 2021-02-29\n", 1, "non-leap Feb 29")
 	ExpectParseErrLine(t, "d = 24:00:00\n", 1, "hour 24 out of range")
@@ -385,9 +391,9 @@ fun TestConflictsAndInvalidSyntaxWithLineNumbers(t: ^testing.Test) {
 
 @Test
 fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
-	let cleanSrc = """
+	let cleanSrc = #"""
 		z_last = true
-		a_first = "hello\\n\\"world\\"\\u0001"
+		a_first = "hello\n\"world\"\u0001"
 		whole_float = 3.0
 		sci_float = 6.626e-34
 		pos_inf = inf
@@ -404,7 +410,7 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 		"" = "blank-key"
 
 		[empty_section]
-		"""
+		"""#
 	let doc = MustParse(t, cleanSrc)
 
 	let out1 = match Format(doc) {
@@ -419,13 +425,16 @@ fun TestDeterministicFormatAndIdempotence(t: ^testing.Test) {
 	let idxFirst = RequireIndex(t, out1.IndexOf("a_first = "), "a_first = ")
 	let idxWhole = RequireIndex(t, out1.IndexOf("whole_float = 3.0"), "whole_float = 3.0")
 	let idxLast = RequireIndex(t, out1.IndexOf("z_last = true"), "z_last = true")
-	let idxAlpha = RequireIndex(t, out1.IndexOf("[alpha.\"beta.gamma\"]"), "[alpha.\"beta.gamma\"]")
+	let idxAlpha = RequireIndex(t, out1.IndexOf(#"[alpha."beta.gamma"]"#), #"[alpha."beta.gamma"]"#)
 	let idxEmpty = RequireIndex(t, out1.IndexOf("[empty_section]"), "[empty_section]")
 	let idxZeta = RequireIndex(t, out1.IndexOf("[zeta]"), "[zeta]")
 
 	t.Assert(idxFirst == 0, "a_first should be emitted first")
 	t.Assert(idxWhole > idxFirst && idxLast > idxWhole, "scalar keys should be sorted")
-	t.Assert(idxAlpha > idxLast && idxEmpty > idxAlpha && idxZeta > idxEmpty, "table sections should follow scalars in sorted order")
+	t.Assert(
+		idxAlpha > idxLast && idxEmpty > idxAlpha && idxZeta > idxEmpty,
+		"table sections should follow scalars in sorted order",
+	)
 
 	let doc2 = MustParse(t, out1)
 	t.Assert(doc2.Equals(doc), "Parse(Format(doc)) must equal doc")
@@ -548,7 +557,9 @@ fun TestNestedArraysOfTablesMultilineTrimDatetimesUnderscoresAndDuplicateKeys(t:
 	t.Assert(MustParse(t, rt).Equals(doc), "nested arrays of tables must round-trip")
 
 	// 2. Multiline string first-line newline trimming (LF, CRLF, basic and literal)
-	let mlTrim = "b1 = \"\"\"\nfirst\nsecond\"\"\"\n" + "b2 = \"\"\"\r\nfirst\r\nsecond\"\"\"\r\n" + "l1 = '''\nfirst\nsecond'''\n" + "l2 = '''\r\nfirst\r\nsecond'''\r\n" + "b3 = \"\"\"first\nsecond\"\"\"\n"
+	let mlTrim = #"b1 = """\#nfirst\#nsecond"""\#n"# + "b2 = \"\"\"\r\nfirst\r\nsecond\"\"\"\r\n" +
+		"l1 = '''\nfirst\nsecond'''\n" + "l2 = '''\r\nfirst\r\nsecond'''\r\n" +
+		#"b3 = """first\#nsecond"""\#n"#
 	let mlDoc = MustParse(t, mlTrim)
 	t.Equal(mlDoc.GetStringOr("b1", ""), "first\nsecond")
 	t.Equal(mlDoc.GetStringOr("b2", ""), "first\nsecond")
@@ -557,7 +568,12 @@ fun TestNestedArraysOfTablesMultilineTrimDatetimesUnderscoresAndDuplicateKeys(t:
 	t.Equal(mlDoc.GetStringOr("b3", ""), "first\nsecond")
 
 	// 3. Local date / time boundaries and leap-year validation
-	let dtSrc = "ld = 2000-02-29\nlt = 23:59:59.999999\nldt = 2024-02-29T12:34:56.789\n"
+	let dtSrc = """
+		ld = 2000-02-29
+		lt = 23:59:59.999999
+		ldt = 2024-02-29T12:34:56.789
+
+		"""
 	let dtDoc = MustParse(t, dtSrc)
 	t.Equal(dtDoc.GetDatetimeOr("ld", ""), "2000-02-29")
 	t.Equal(dtDoc.GetDatetimeOr("lt", ""), "23:59:59.999999")
@@ -589,7 +605,18 @@ fun TestNestedArraysOfTablesMultilineTrimDatetimesUnderscoresAndDuplicateKeys(t:
 
 @Test
 fun TestFloatSerializationCrossPlatformRoundTrip(t: ^testing.Test) {
-	let src = "min_sub = 5e-324\nmax_fin = 1.7976931348623157e308\nmax_neg = -1.7976931348623157e308\nlarge = 4.052184489818676e60\nneg_zero = -0.0\npi = 3.141592653589793\nfrac = 0.1\nratio = 6.626e-34\nexact_int = 42.0\n"
+	let src = """
+		min_sub = 5e-324
+		max_fin = 1.7976931348623157e308
+		max_neg = -1.7976931348623157e308
+		large = 4.052184489818676e60
+		neg_zero = -0.0
+		pi = 3.141592653589793
+		frac = 0.1
+		ratio = 6.626e-34
+		exact_int = 42.0
+
+		"""
 	let doc = MustParse(t, src)
 	t.Assert(doc.GetFloatOr("max_fin", 0.0) > 1.79e308, "max finite float must parse as finite, not +Inf")
 	t.Assert(doc.GetFloatOr("max_neg", 0.0) < -1.79e308, "negative max finite float must parse as finite, not -Inf")
@@ -646,16 +673,25 @@ fun TestTomlLongMantissaFloatFastAndAccurate(t: ^testing.Test) {
 	let startNs = time.NowNanos()
 	let doc = MustParse(t, src)
 	let elapsedNs = time.NowNanos() - startNs
-	t.Assert(elapsedNs < 50_000_000, "10000-digit mantissa parse should finish in <50ms, took " + elapsedNs.ToString() + "ns")
+	t.Assert(
+		elapsedNs < 50_000_000,
+		"10000-digit mantissa parse should finish in <50ms, took " + elapsedNs.ToString() + "ns",
+	)
 	let f = doc.GetFloatOr("x", 0.0)
 	let expected = 1.0 / 9.0
-	let diff = if f > expected { f - expected } else { expected - f }
+	let diff = if f > expected {
+		f - expected
+	} else {
+		expected - f
+	}
 	t.Assert(diff < 1.0e-16, "long mantissa float should be close to 1/9")
 }
 
 @Test
 fun TestParseWhitespaceAroundKeysAndValues(t: ^testing.Test) {
-	let src = "  k =  42  \n" + "\ttabbed\t=\t7\t# trailing comment\n" + "flt =  3.5  \n" + "crlf =  12  \r\n" + "arr = [  1 ,  2 ,  { x =  9  }  ]  \n" + "inline = { a =  1  , b =  2  }\n"
+	let src = "  k =  42  \n" + "\ttabbed\t=\t7\t# trailing comment\n" + "flt =  3.5  \n" +
+		"crlf =  12  \r\n" + "arr = [  1 ,  2 ,  { x =  9  }  ]  \n" +
+		"inline = { a =  1  , b =  2  }\n"
 	let doc = MustParse(t, src)
 	t.Equal(doc.GetIntOr("k", 0), 42)
 	t.Equal(doc.GetIntOr("tabbed", 0), 7)
@@ -674,7 +710,11 @@ fun TestParseWhitespaceAroundKeysAndValues(t: ^testing.Test) {
 
 @Test
 fun TestRejectIllegalIntegerAndFloatFormats(t: ^testing.Test) {
-	let badValues = ["42abc", "1 2", "1e", "1e+", "1e-", "1.2.3", ".5", "5.", "0x", "0xG", "0o8", "0b102", "++1", "--1", "+-1", "1_000_", "1__0", "0x_1", "0x1_", "1e_5", "1._5", "- 1", "+ 1", "01", "-01", "0x1p2", "nan1", "infinity", "tru", "falsee", "1.0e", "1e+1.0"]
+	let badValues = [
+		"42abc", "1 2", "1e", "1e+", "1e-", "1.2.3", ".5", "5.", "0x", "0xG", "0o8", "0b102", "++1",
+		"--1", "+-1", "1_000_", "1__0", "0x_1", "0x1_", "1e_5", "1._5", "- 1", "+ 1", "01", "-01",
+		"0x1p2", "nan1", "infinity", "tru", "falsee", "1.0e", "1e+1.0",
+	]
 	for bad in badValues {
 		ExpectParseErrLine(t, "x = " + bad + "\n", 1, "illegal number format: " + bad)
 	}

@@ -5,7 +5,7 @@ def Parser {
 		match bv {
 			.Leaf(v) => v
 			.StaticArr(items) => {
-				let out: List[Value] = []
+				let out: List[Value] = List[Value].WithCapacity(items.Len())
 				for item in items {
 					out.Push(self.MaterializeVal(item))
 				}
@@ -13,7 +13,7 @@ def Parser {
 			}
 			.Tbl(tid) => .Table(self.MaterializeTable(tid))
 			.ArrOfTbls(tids) => {
-				let out: List[Value] = []
+				let out: List[Value] = List[Value].WithCapacity(tids.Len())
 				for tid in tids {
 					out.Push(.Table(self.MaterializeTable(tid)))
 				}
@@ -24,7 +24,7 @@ def Parser {
 
 	fun MaterializeTable(self, tid: I64) -> Map[String, Value] {
 		let srcTbl = self.tables[tid]
-		let out: Map[String, Value] = [:]
+		let out: Map[String, Value] = Map[String, Value].WithCapacity(srcTbl.entries.Len())
 		let ks = srcTbl.entries.Keys()
 		for k in ks {
 			if let .Some(bv) = srcTbl.entries.Get(k) {
@@ -39,7 +39,9 @@ def Parser {
 		var currentScopeId = 0
 		for self.pos < self.src.Len() {
 			_ = try self.SkipWsCommentsAndNewlines()
-			if self.pos >= self.src.Len() { break }
+			if self.pos >= self.src.Len() {
+				break
+			}
 
 			let stmtLine = self.line
 			if self.src.ByteAt(self.pos) == b'[' {
@@ -47,7 +49,8 @@ def Parser {
 					self.pos += 2
 					let path = try self.ParseDottedKey()
 					self.SkipWs()
-					if self.pos + 1 >= self.src.Len() || self.src.ByteAt(self.pos) != b']' || self.src.ByteAt(self.pos + 1) != b']' {
+					if self.pos + 1 >= self.src.Len() || self.src.ByteAt(self.pos) != b']' ||
+							self.src.ByteAt(self.pos + 1) != b']' {
 						return .Err(FormatLineErr(self.line, "expected closing ']]' for array of tables header"))
 					}
 					self.pos += 2
@@ -100,11 +103,15 @@ pub fun Parse(src: String) -> Value ! TomlError {
 
 fun ParsePathSegments(dottedPath: String) -> ?List[String] {
 	let segs: List[String] = []
-	if dottedPath.Len() == 0 { return .Some(segs) }
+	if dottedPath.Len() == 0 {
+		return .Some(segs)
+	}
 	var p = Parser.New(dottedPath)
 	for p.pos < dottedPath.Len() {
 		p.SkipWs()
-		if p.pos >= dottedPath.Len() { return .None }
+		if p.pos >= dottedPath.Len() {
+			return .None
+		}
 		let b = dottedPath.ByteAt(p.pos)
 		if b == b'"' {
 			match p.ParseBasicString() {
@@ -122,25 +129,37 @@ fun ParsePathSegments(dottedPath: String) -> ?List[String] {
 				p.pos += 1
 			}
 			let raw = dottedPath[start..p.pos].TrimRight()
-			if raw.Len() == 0 { return .None }
+			if raw.Len() == 0 {
+				return .None
+			}
 			segs.Push(raw)
 		}
 		p.SkipWs()
 		if p.pos < dottedPath.Len() {
-			if dottedPath.ByteAt(p.pos) != b'.' { return .None }
+			if dottedPath.ByteAt(p.pos) != b'.' {
+				return .None
+			}
 			p.pos += 1
-			if p.pos >= dottedPath.Len() { return .None }
+			if p.pos >= dottedPath.Len() {
+				return .None
+			}
 		}
 	}
 	.Some(segs)
 }
 
 fun ParseArrayIndex(seg: String) -> ?I64 {
-	if seg.Len() == 0 { return .None }
-	if seg.Len() > 1 && seg.ByteAt(0) == b'0' { return .None }
+	if seg.Len() == 0 {
+		return .None
+	}
+	if seg.Len() > 1 && seg.ByteAt(0) == b'0' {
+		return .None
+	}
 	var i = 0
 	for i < seg.Len() {
-		if !IsAsciiDigit(seg.ByteAt(i)) { return .None }
+		if !IsAsciiDigit(seg.ByteAt(i)) {
+			return .None
+		}
 		i += 1
 	}
 	I64.Parse(seg)
@@ -179,7 +198,9 @@ def Value {
 			.Float(a) => {
 				match other {
 					.Float(b) => {
-						if a != a && b != b { return true }
+						if a != a && b != b {
+							return true
+						}
 						a == b
 					}
 					_ => false
@@ -200,10 +221,14 @@ def Value {
 			.Array(a) => {
 				match other {
 					.Array(b) => {
-						if a.Len() != b.Len() { return false }
+						if a.Len() != b.Len() {
+							return false
+						}
 						var i = 0
 						for i < a.Len() {
-							if !a[i].Equals(b[i]) { return false }
+							if !a[i].Equals(b[i]) {
+								return false
+							}
 							i += 1
 						}
 						true
@@ -214,7 +239,9 @@ def Value {
 			.Table(a) => {
 				match other {
 					.Table(b) => {
-						if a.Len() != b.Len() { return false }
+						if a.Len() != b.Len() {
+							return false
+						}
 						let ks = a.Keys()
 						for k in ks {
 							match a.Get(k) {
@@ -223,7 +250,9 @@ def Value {
 									match b.Get(k) {
 										.None => return false
 										.Some(bv) => {
-											if !av.Equals(bv) { return false }
+											if !av.Equals(bv) {
+												return false
+											}
 										}
 									}
 								}
@@ -258,7 +287,9 @@ def Value {
 	/// Looks up a value by dotted path (supports quoted key segments such as `site."google.com"` and array indices such as `generators.0.name`).
 
 	pub fun GetPath(self, dottedPath: String) -> ?Value {
-		if dottedPath == "" { return self.Get("") }
+		if dottedPath == "" {
+			return self.Get("")
+		}
 		let segs = match ParsePathSegments(dottedPath) {
 			.Some(s) => s
 			.None => return .None
@@ -279,7 +310,9 @@ def Value {
 				.Array(items) => {
 					match ParseArrayIndex(seg) {
 						.Some(idx) => {
-							if idx < 0 || idx >= items.Len() { return .None }
+							if idx < 0 || idx >= items.Len() {
+								return .None
+							}
 							cur = items[idx]
 						}
 						.None => return .None

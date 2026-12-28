@@ -178,13 +178,15 @@ def Parser {
 		}
 		let b = self.src.ByteAt(self.pos)
 		if b == b'"' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' && self.src.ByteAt(self.pos + 2) == b'"' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' &&
+					self.src.ByteAt(self.pos + 2) == b'"' {
 				return .Err(FormatLineErr(self.line, "multiline basic strings are not allowed as keys"))
 			}
 			return self.ParseBasicString()
 		}
 		if b == b'\'' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' && self.src.ByteAt(self.pos + 2) == b'\'' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' &&
+					self.src.ByteAt(self.pos + 2) == b'\'' {
 				return .Err(FormatLineErr(self.line, "multiline literal strings are not allowed as keys"))
 			}
 			return self.ParseLiteralString()
@@ -328,7 +330,8 @@ def Parser {
 		}
 		let b = self.src.ByteAt(self.pos)
 		if b == b'"' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' && self.src.ByteAt(self.pos + 2) == b'"' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' &&
+					self.src.ByteAt(self.pos + 2) == b'"' {
 				let s = try self.ParseMultilineBasicString()
 				return .Ok(.Leaf(.Str(s)))
 			}
@@ -336,15 +339,20 @@ def Parser {
 			return .Ok(.Leaf(.Str(s)))
 		}
 		if b == b'\'' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' && self.src.ByteAt(self.pos + 2) == b'\'' {
+			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' &&
+					self.src.ByteAt(self.pos + 2) == b'\'' {
 				let s = try self.ParseMultilineLiteralString()
 				return .Ok(.Leaf(.Str(s)))
 			}
 			let s = try self.ParseLiteralString()
 			return .Ok(.Leaf(.Str(s)))
 		}
-		if b == b'[' { return self.ParseArray(depth + 1) }
-		if b == b'{' { return self.ParseInlineTable(depth + 1) }
+		if b == b'[' {
+			return self.ParseArray(depth + 1)
+		}
+		if b == b'{' {
+			return self.ParseInlineTable(depth + 1)
+		}
 
 		let tokLine = self.line
 		let start = self.pos
@@ -353,7 +361,10 @@ def Parser {
 		}
 		let firstPartLen = self.pos - start
 		if firstPartLen == 10 && self.src.ByteAt(start + 4) == b'-' && self.src.ByteAt(start + 7) == b'-' {
-			if self.pos + 3 < self.src.Len() && self.src.ByteAt(self.pos) == b' ' && IsAsciiDigit(self.src.ByteAt(self.pos + 1)) && IsAsciiDigit(self.src.ByteAt(self.pos + 2)) && self.src.ByteAt(self.pos + 3) == b':' {
+			if self.pos + 3 < self.src.Len() && self.src.ByteAt(self.pos) == b' ' &&
+					IsAsciiDigit(self.src.ByteAt(self.pos + 1)) &&
+					IsAsciiDigit(self.src.ByteAt(self.pos + 2)) &&
+					self.src.ByteAt(self.pos + 3) == b':' {
 				self.pos += 1
 				for self.pos < self.src.Len() && !IsValueDelim(self.src.ByteAt(self.pos)) {
 					self.pos += 1
@@ -432,7 +443,10 @@ def Parser {
 								self.tables.Set(childTid, childTbl)
 								.Ok(childTid)
 							}
-							_ => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'"))
+							_ => .Err(FormatLineErr(
+								lineNum,
+								"duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'",
+							))
 						}
 					}
 					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as a table"))
@@ -464,13 +478,23 @@ def Parser {
 						self.tables.Set(parentTid, parentTbl)
 						.Ok(elemTid)
 					}
-					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables"))
+					_ => .Err(FormatLineErr(
+						lineNum,
+						"cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables",
+					))
 				}
 			}
 		}
 	}
 
-	fun InsertDottedKey(var self, baseTid: I64, scopeId: I64, path: List[String], val: BuildVal, lineNum: I64) -> Bool ! TomlError {
+	fun InsertDottedKey(
+		var self,
+		baseTid: I64,
+		scopeId: I64,
+		path: List[String],
+		val: BuildVal,
+		lineNum: I64,
+	) -> Bool ! TomlError {
 		let baseDepth = self.tables[baseTid].depth
 		if baseDepth + path.Len() > MAX_NESTING_DEPTH {
 			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
@@ -495,7 +519,10 @@ def Parser {
 							match childTbl.state {
 								.DottedOpen(owner) => {
 									if owner != scopeId {
-										return .Err(FormatLineErr(lineNum, "cannot modify previously defined dotted table '" + seg + "'"))
+										return .Err(FormatLineErr(
+											lineNum,
+											"cannot modify previously defined dotted table '" + seg + "'",
+										))
 									}
 									curTid = childTid
 								}
@@ -505,7 +532,10 @@ def Parser {
 									curTid = childTid
 								}
 								.ExplicitHeader => {
-									return .Err(FormatLineErr(lineNum, "cannot add keys via dotted path to explicitly defined table '" + seg + "'"))
+									return .Err(FormatLineErr(
+										lineNum,
+										"cannot add keys via dotted path to explicitly defined table '" + seg + "'",
+									))
 								}
 								.InlineSealed => {
 									return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
@@ -522,7 +552,7 @@ def Parser {
 		}
 
 		let leafKey = path[path.Len() - 1]
-		var targetTbl = self.tables[curTid]
+		let targetTbl = self.tables[curTid]
 		if targetTbl.entries.Has(leafKey) {
 			return .Err(FormatLineErr(lineNum, "duplicate key '" + leafKey + "'"))
 		}

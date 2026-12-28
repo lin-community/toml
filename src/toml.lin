@@ -25,7 +25,7 @@ fun IsTomlWs(b: U8) -> Bool {
 }
 
 fun IsBareKeyChar(b: U8) -> Bool {
-	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-'
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
 }
 
 fun IsAsciiDigit(b: U8) -> Bool {
@@ -33,9 +33,9 @@ fun IsAsciiDigit(b: U8) -> Bool {
 }
 
 fun IsDisallowedSingleLineCtrl(b: U8) -> Bool {
-	b < 0x20 as U8 && b != b'\t' || b == 0x7F as U8
+	(b < 0x20 as U8 && b != b'\t') || b == 0x7F as U8
 }
 
 fun IsDisallowedMultilineCtrl(b: U8) -> Bool {
-	b < 0x20 as U8 && b != b'\t' && b != b'\n' && b != b'\r' || b == 0x7F as U8
+	(b < 0x20 as U8 && b != b'\t' && b != b'\n' && b != b'\r') || b == 0x7F as U8
 }

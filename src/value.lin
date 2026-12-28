@@ -1,10 +1,14 @@
 import std.strings
 
 fun IsValidBareKey(k: String) -> Bool {
-	if k.Len() == 0 { return false }
+	if k.Len() == 0 {
+		return false
+	}
 	var i = 0
 	for i < k.Len() {
-		if !IsBareKeyChar(k.ByteAt(i)) { return false }
+		if !IsBareKeyChar(k.ByteAt(i)) {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -37,13 +41,13 @@ fun FormatBasicString(s: String) -> String ! TomlError {
 			} else if b == b'\r' {
 				sb.Append("\\r")
 			} else if b == b'"' {
-				sb.Append("\\\"")
+				sb.Append(#"\""#)
 			} else if b == b'\\' {
-				sb.Append("\\\\")
+				sb.Append(#"\\"#)
 			} else {
 				let v = b as I64
 				sb.Append("\\u00")
-				sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+				sb.AppendByte(hex.ByteAt((v >> 4) & 15))
 				sb.AppendByte(hex.ByteAt(v & 15))
 			}
 			segStart = i + 1
@@ -59,7 +63,9 @@ fun FormatBasicString(s: String) -> String ! TomlError {
 
 /// Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
 pub fun FormatKey(k: String) -> String ! TomlError {
-	if IsValidBareKey(k) { return .Ok(k) }
+	if IsValidBareKey(k) {
+		return .Ok(k)
+	}
 	FormatBasicString(k)
 }
 
@@ -291,15 +297,35 @@ fun DyadicToDecimalDigits(coeff: U64, exp2: I64) -> DecimalDigits {
 }
 
 fun CompareDecimalDigits(digitsA: String, expA: I64, digitsB: String, expB: I64) -> I64 {
-	if expA < expB { return -1 }
-	if expA > expB { return 1 }
-	let maxLen = if digitsA.Len() > digitsB.Len() { digitsA.Len() } else { digitsB.Len() }
+	if expA < expB {
+		return -1
+	}
+	if expA > expB {
+		return 1
+	}
+	let maxLen = if digitsA.Len() > digitsB.Len() {
+		digitsA.Len()
+	} else {
+		digitsB.Len()
+	}
 	var i = 0
 	for i < maxLen {
-		let a = if i < digitsA.Len() { digitsA.ByteAt(i) } else { b'0' }
-		let b = if i < digitsB.Len() { digitsB.ByteAt(i) } else { b'0' }
-		if a < b { return -1 }
-		if a > b { return 1 }
+		let a = if i < digitsA.Len() {
+			digitsA.ByteAt(i)
+		} else {
+			b'0'
+		}
+		let b = if i < digitsB.Len() {
+			digitsB.ByteAt(i)
+		} else {
+			b'0'
+		}
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
 		i += 1
 	}
 	0
@@ -308,7 +334,7 @@ fun CompareDecimalDigits(digitsA: String, expA: I64, digitsB: String, expB: I64)
 // Exact pure-Lin IEEE-754 decomposition and decimal rounding keeps serialized floats deterministic across platforms.
 fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 	let bits = FloatToBits(mag)
-	let expBits = (bits >> 52u64 & 0x7FFu64) as I64
+	let expBits = ((bits >> 52u64) & 0x7FFu64) as I64
 	let frac = bits & 0x000FFFFFFFFFFFFFu64
 	var mant = frac
 	var e2 = -1074
@@ -329,7 +355,7 @@ fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 		lowerExp = e2 - 2
 	}
 	let lower = DyadicToDecimalDigits(lowerCoeff, lowerExp)
-	let inclusive = mant & 1u64 == 0u64
+	let inclusive = (mant & 1u64) == 0u64
 
 	var n = 1
 	for n <= 17 {
@@ -339,22 +365,36 @@ fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 		let cand = RenderDecimalFloat(candDigits, exp10, neg)
 		let cLow = CompareDecimalDigits(candDigits, exp10, lower.digits, lower.exp10)
 		let cUp = CompareDecimalDigits(candDigits, exp10, upper.digits, upper.exp10)
-		let inInterval = if inclusive { cLow >= 0 && cUp <= 0 } else { cLow > 0 && cUp < 0 }
-		if inInterval { return cand }
+		let inInterval = if inclusive {
+			cLow >= 0 && cUp <= 0
+		} else {
+			cLow > 0 && cUp < 0
+		}
+		if inInterval {
+			return cand
+		}
 		n += 1
 	}
 	RenderDecimalFloat(TrimTrailingZeroChars(digits), baseExp, neg)
 }
 
 fun FormatFloatLiteral(f: F64) -> String {
-	if f != f { return "nan" }
+	if f != f {
+		return "nan"
+	}
 	let posInf = 1.0 / 0.0
 	let negInf = -1.0 / 0.0
-	if f == posInf { return "inf" }
-	if f == negInf { return "-inf" }
+	if f == posInf {
+		return "inf"
+	}
+	if f == negInf {
+		return "-inf"
+	}
 	if f == 0.0 {
 		let bits = FloatToBits(f)
-		if bits >> 63u64 != 0u64 { return "-0.0" }
+		if (bits >> 63u64) != 0u64 {
+			return "-0.0"
+		}
 		return "0.0"
 	}
 	let neg = f < 0.0
@@ -365,7 +405,9 @@ fun FormatFloatLiteral(f: F64) -> String {
 fun IsArrayOfTablesValue(v: Value) -> Bool {
 	match v {
 		.Array(items) => {
-			if items.Len() == 0 { return false }
+			if items.Len() == 0 {
+				return false
+			}
 			for item in items {
 				match item {
 					.Table(_) => {}
@@ -379,7 +421,7 @@ fun IsArrayOfTablesValue(v: Value) -> Bool {
 }
 
 fun SortedKeys(m: Map[String, Value]) -> List[String] {
-	var ks = m.Keys()
+	let ks = m.Keys()
 	ks.Sort()
 	ks
 }
@@ -397,6 +439,9 @@ fun FormatInlineValue(v: Value) -> String ! TomlError {
 			.Ok(dt)
 		}
 		.Array(items) => {
+			if items.Len() == 0 {
+				return .Ok("[]")
+			}
 			let sb = StringBuilder.New()
 			sb.AppendByte(b'[')
 			var i = 0
@@ -413,7 +458,9 @@ fun FormatInlineValue(v: Value) -> String ! TomlError {
 		}
 		.Table(m) => {
 			let ks = SortedKeys(m)
-			if ks.Len() == 0 { return .Ok("{}") }
+			if ks.Len() == 0 {
+				return .Ok("{}")
+			}
 			let sb = StringBuilder.New()
 			sb.Append("{ ")
 			var i = 0
@@ -437,16 +484,13 @@ fun FormatInlineValue(v: Value) -> String ! TomlError {
 	}
 }
 
-fun AppendChildPath(prefix: List[String], key: String) -> List[String] {
-	let next: List[String] = List[String].WithCapacity(prefix.Len() + 1)
-	for seg in prefix {
-		next.Push(seg)
-	}
-	next.Push(key)
-	next
-}
-
-fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[String], forceHeader: Bool, isArrayElem: Bool) -> Bool ! TomlError {
+fun EmitTableSections(
+	sb: StringBuilder,
+	tbl: Map[String, Value],
+	prefix: List[String],
+	forceHeader: Bool,
+	isArrayElem: Bool,
+) -> Bool ! TomlError {
 	let ks = SortedKeys(tbl)
 	let scalarKeys: List[String] = []
 	let subtableKeys: List[String] = []
@@ -498,8 +542,10 @@ fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[S
 	for k in subtableKeys {
 		if let .Some(v) = tbl.Get(k) {
 			if let .Table(subTbl) = v {
-				let childPath = AppendChildPath(prefix, k)
-				_ = try EmitTableSections(sb, subTbl, childPath, false, false)
+				prefix.Push(k)
+				let ok = EmitTableSections(sb, subTbl, prefix, false, false)
+				_ = prefix.Pop()
+				_ = try ok
 			}
 		}
 	}
@@ -507,12 +553,17 @@ fun EmitTableSections(sb: StringBuilder, tbl: Map[String, Value], prefix: List[S
 	for k in aotKeys {
 		if let .Some(v) = tbl.Get(k) {
 			if let .Array(items) = v {
-				let childPath = AppendChildPath(prefix, k)
+				prefix.Push(k)
 				for item in items {
 					if let .Table(elemTbl) = item {
-						_ = try EmitTableSections(sb, elemTbl, childPath, true, true)
+						let ok = EmitTableSections(sb, elemTbl, prefix, true, true)
+						if let .Err(e) = ok {
+							_ = prefix.Pop()
+							return .Err(e)
+						}
 					}
 				}
+				_ = prefix.Pop()
 			}
 		}
 	}
