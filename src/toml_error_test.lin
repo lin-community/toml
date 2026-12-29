@@ -142,4 +142,19 @@ fun TestTomlCumulativeDepthBypassRejected(t: ^testing.Test) {
 			t.Equal(e.message, "nesting depth exceeds limit")
 		}
 	}
+
+	// Deep array nesting (including empty innermost array at exact depth 129) must fail closed.
+	let deepArr = "x = " + "[".Repeat(129) + "]".Repeat(129) + "\n"
+	match Parse(deepArr) {
+		.Ok(_) => t.Fail("expected 129-level empty nested array to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.LimitExceeded)
+			t.Equal(e.message, "nesting depth exceeds limit")
+		}
+	}
+	let okArr = "x = " + "[".Repeat(128) + "]".Repeat(128) + "\n"
+	match Parse(okArr) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected 128-level nested array to succeed: " + e.ToString())
+	}
 }

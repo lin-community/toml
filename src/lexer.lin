@@ -244,6 +244,9 @@ def Parser {
 	}
 
 	fun ParseArray(var self, depth: I64) -> BuildVal ! TomlError {
+		if depth > MAX_NESTING_DEPTH {
+			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
+		}
 		let startLine = self.line
 		self.pos += 1 // '['
 		let items: List[BuildVal] = []
