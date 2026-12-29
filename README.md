@@ -1,5 +1,7 @@
 # toml
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin TOML v1.0 parser, document AST, dotted-path query helpers, and deterministic serializer for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
@@ -18,13 +20,17 @@ Pure-Lin TOML v1.0 parser, document AST, dotted-path query helpers, and determin
 - **Deterministic Serializer (`Format` & `FormatTable`)**:
   - Emits lexicographically sorted scalar keys first, followed by `[subtables]` and `[[array_of_tables]]` sections so `Parse(Format(doc))` round-trips cleanly.
   - Exact pure-Lin IEEE-754 decimal formatting keeps float output deterministic and idempotent across native, WASM, and JS targets.
+- **Zero-dependency Performance**:
+  - `@NoGC` classifiers, `fixed`-pointer scans, single-pass scalar classification, pre-sized AST maps, and format prefix reuse keep parsing and formatting lean with zero external dependencies.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/toml" = "0.2.0"
+"lin-community/toml" = "0.2.1"
 ```
+
+Requires Lin `>=0.22.0`.
 
 ```bash
 lin fetch
@@ -42,7 +48,7 @@ name = "demo"
 version = "0.1.0"
 
 [dependencies]
-"lin-community/toml" = "0.2.0"
+"lin-community/toml" = "0.2.1"
 
 [[generators]]
 name = "bindgen"
