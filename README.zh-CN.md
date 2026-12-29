@@ -20,17 +20,31 @@
 - **确定性序列化器（`Format` 与 `FormatTable`）**：
   - 先按字典序输出标量键，再输出 `[subtables]` 与 `[[array_of_tables]]` 节，确保 `Parse(Format(doc))` 无损往返。
   - 精确的纯 Lin IEEE-754 十进制格式化，保证跨 native、WASM 与 JS 目标输出确定且幂等。
-- **零依赖高性能实现**：
-  - 内置 `@NoGC` 分类器、`fixed` 指针扫描、单遍标量分类、预分配尺寸的 AST Map 以及格式化前缀复用；IEEE-754 `F64 <-> U64` 位重解释均附 `// SAFETY:` 契约。
+- **零依赖 SIMD 与零拷贝高性能实现（`0.2.3`）**：
+  - `core.simd.U8x16` 向量化字符串、字面量、注释、转义与 UTF-8 ASCII 扫描（`src/simd_scan.lin`）。
+  - 单遍直建 `Map[String, Value]` AST（消除中间表复制）、单键与单段表头快速路径、精确 IEEE-754 浮点快速解析与格式化路径（`mant < 2^53` 且 `|decExp| <= 22`，超出回退精确大整数），以及单缓冲 `List[U8]` 序列化器。
+  - 新增零分配缓冲 API：`ParseSlice`、`ParseTableSlice`、`FormatInto` 与 `FormatTableInto`。
+
+## 性能基准
+
+测试环境：Apple M6（`aarch64-macos`），`Lin 0.22.0-rc.1 --opt speed`，对比 `0.2.2` 基线与 Python 3.15 `tomllib`：
+
+| 负载 | `toml 0.2.2` | `toml 0.2.3` | 加速比 | 参考对比 |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchTomlParseAndFormat/parse_64_sections` | `336.7 us`（`17.4 MB/s`，`1491 allocs`） | **`128.5 us`**（`45.6 MB/s`，`423 allocs`） | **2.62×** | — |
+| `BenchTomlParseAndFormat/format_64_sections` | `183.3 us`（`32.0 MB/s`，`911 allocs`） | **`100.8 us`**（`58.1 MB/s`，`168 allocs`） | **1.82×** | — |
+| 1 MiB 混合 TOML（`Parse`） | `42.49 ms`（`23.6 MB/s`） | **`10.53 ms`** (`95.3 MB/s`) | **4.03×** | Python 3.15 `tomllib`：`39.81 ms`（`25.1 MB/s`，**快 3.78×**） |
+| 1 MiB 混合 TOML（`ParseSlice`） | — | **`10.79 ms`** (`93.1 MB/s`) | — | — |
+| 1 MiB 混合 TOML（`FormatInto`，0 字节差异） | `29.82 ms`（`27.8 MB/s`） | **`9.99 ms`** (`82.9 MB/s`) | **2.99×** | — |
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/toml" = "0.2.1"
+"lin-community/toml" = "0.2.3"
 ```
 
-需要 Lin `>=0.22.0`。
+需要 Lin `>=0.22.0-rc.1`。
 
 ```bash
 lin fetch
@@ -48,7 +62,7 @@ name = "demo"
 version = "0.1.0"
 
 [dependencies]
-"lin-community/toml" = "0.2.1"
+"lin-community/toml" = "0.2.3"
 
 [[generators]]
 name = "bindgen"

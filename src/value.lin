@@ -6,88 +6,63 @@ fun IsValidBareKey(k: String) -> Bool {
 	if n == 0 {
 		return false
 	}
+	var valid = true
 	fixed (k) {
+		// SAFETY: `k` is pinned by `fixed`; `k.AsPtr()` is valid for `[0, n)`.
 		unsafe {
 			let kp = k.AsPtr()
 			var i = 0
 			for i < n {
-				if !IsBareKeyChar(*(kp + i)) {
-					return false
-				}
-				i += 1
-			}
-		}
-	}
-	true
-}
-
-fun FormatBasicString(s: String) -> String ! TomlError {
-	if !s.IsValidUtf8() {
-		return .Err(TomlError.New(.InvalidInput, "string contains invalid UTF-8"))
-	}
-	let n = s.Len()
-	var firstSpecial: I64 = -1
-	fixed (s) {
-		unsafe {
-			let sp = s.AsPtr()
-			var i = 0
-			for i < n {
-				let b = *(sp + i)
-				if b < 0x20 as U8 || b == 0x7F as U8 || b == b'"' || b == b'\\' {
-					firstSpecial = i
+				if BARE_KEY_LUT[*(kp + i) as I64] == 0u8 {
+					valid = false
 					break
 				}
 				i += 1
 			}
 		}
 	}
-	if firstSpecial < 0 {
-		let sb = StringBuilder.WithCapacity(n + 2)
-		sb.AppendByte(b'"')
-		sb.Append(s)
-		sb.AppendByte(b'"')
-		return .Ok(sb.Build())
+	valid
+}
+
+fun FormatBasicString(s: String) -> String ! TomlError {
+	let dst = List[U8].WithCapacity(s.Len() + 4)
+	_ = try AppendBasicStringToList(dst, s)
+	.Ok(String.FromBytes(dst.AsSlice()))
+}
+
+fun AppendKeyToList(dst: List[U8], k: String) -> Bool ! TomlError {
+	let n = k.Len()
+	if n == 0 {
+		AppendRawStr(dst, "\"\"")
+		return .Ok(true)
 	}
-	let hex = "0123456789ABCDEF"
-	let sb = StringBuilder.WithCapacity(n + 8)
-	sb.AppendByte(b'"')
-	var segStart = 0
-	var i = firstSpecial
-	for i < n {
-		let b = s.ByteAt(i)
-		if b < 0x20 as U8 || b == 0x7F as U8 || b == b'"' || b == b'\\' {
-			if i > segStart {
-				sb.Append(s[segStart..i])
+	let base = dst.Len()
+	dst.Reserve(n)
+	var allBare = true
+	fixed (dst, k) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; both buffers pinned.
+		unsafe {
+			let dp = dst.AsPtr() + base
+			let kp = k.AsPtr()
+			var i = 0
+			for i < n {
+				let b = *(kp + i)
+				if BARE_KEY_LUT[b as I64] == 0u8 {
+					allBare = false
+					break
+				}
+				*(dp + i) = b
+				i += 1
 			}
-			if b == 0x08 as U8 {
-				sb.Append("\\b")
-			} else if b == b'\t' {
-				sb.Append("\\t")
-			} else if b == b'\n' {
-				sb.Append("\\n")
-			} else if b == 0x0C as U8 {
-				sb.Append("\\f")
-			} else if b == b'\r' {
-				sb.Append("\\r")
-			} else if b == b'"' {
-				sb.Append(#"\""#)
-			} else if b == b'\\' {
-				sb.Append(#"\\"#)
-			} else {
-				let v = b as I64
-				sb.Append("\\u00")
-				sb.AppendByte(hex.ByteAt((v >> 4) & 15))
-				sb.AppendByte(hex.ByteAt(v & 15))
+			if allBare {
+				dst.SetLen(base + n)
 			}
-			segStart = i + 1
 		}
-		i += 1
 	}
-	if n > segStart {
-		sb.Append(s[segStart..n])
+	if allBare {
+		return .Ok(true)
 	}
-	sb.AppendByte(b'"')
-	.Ok(sb.Build())
+	AppendBasicStringToList(dst, k)
 }
 
 /// Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
@@ -98,22 +73,16 @@ pub fun FormatKey(k: String) -> String ! TomlError {
 	FormatBasicString(k)
 }
 
-fun FormatKeyPath(path: List[String]) -> String ! TomlError {
-	var cap = path.Len()
-	for seg in path {
-		cap += seg.Len() + 2
-	}
-	let sb = StringBuilder.WithCapacity(cap)
+fun AppendKeyPathToList(dst: List[U8], path: List[String]) -> Bool ! TomlError {
 	var i = 0
 	for i < path.Len() {
 		if i > 0 {
-			sb.AppendByte(b'.')
+			dst.Push(b'.')
 		}
-		let ek = try FormatKey(path[i])
-		sb.Append(ek)
+		_ = try AppendKeyToList(dst, path[i])
 		i += 1
 	}
-	.Ok(sb.Build())
+	.Ok(true)
 }
 
 struct RoundCoeffResult {
@@ -121,6 +90,7 @@ struct RoundCoeffResult {
 	expShift: I64
 }
 
+@NoGC
 fun FloatToBits(v: F64) -> U64 {
 	// SAFETY: identical-size stack IEEE-754 bit reinterpretation (F64 <-> U64).
 	unsafe {
@@ -391,7 +361,6 @@ fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 		let rc = RoundedCoeff(digits, n)
 		let exp10 = baseExp + rc.expShift
 		let candDigits = TrimTrailingZeroChars(rc.coeff.ToString())
-		let cand = RenderDecimalFloat(candDigits, exp10, neg)
 		let cLow = CompareDecimalDigits(candDigits, exp10, lower.digits, lower.exp10)
 		let cUp = CompareDecimalDigits(candDigits, exp10, upper.digits, upper.exp10)
 		let inInterval = if inclusive {
@@ -400,35 +369,138 @@ fun ExactFormatFloat(mag: F64, neg: Bool) -> String {
 			cLow > 0 && cUp < 0
 		}
 		if inInterval {
-			return cand
+			return RenderDecimalFloat(candDigits, exp10, neg)
 		}
 		n += 1
 	}
 	RenderDecimalFloat(TrimTrailingZeroChars(digits), baseExp, neg)
 }
 
-fun FormatFloatLiteral(f: F64) -> String {
+fun AppendFixedDecimalToList(dst: List[U8], q: U64, fracDigits: I64, neg: Bool) {
+	if neg {
+		dst.Push(b'-')
+	}
+	var buf: Array[U8, 24] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
+	var cur = q
+	var idx = 24
+	for cur > 0u64 {
+		idx -= 1
+		buf[idx] = (b'0' as U64 + cur % 10u64) as U8
+		cur = cur / 10u64
+	}
+	let dLen = 24 - idx
+	if dLen > fracDigits {
+		let intLen = dLen - fracDigits
+		let base = dst.Len()
+		dst.Reserve(dLen + 1)
+		fixed (dst) {
+			// SAFETY: `dst.Reserve(dLen + 1)` ensures capacity >= `base + dLen + 1`; `idx` in `[0, 24)`.
+			unsafe {
+				let dp = dst.AsPtr() + base
+				var i = 0
+				for i < intLen {
+					*(dp + i) = buf[idx + i]
+					i += 1
+				}
+				*(dp + intLen) = b'.'
+				var j = 0
+				for j < fracDigits {
+					*(dp + intLen + 1 + j) = buf[idx + intLen + j]
+					j += 1
+				}
+				dst.SetLen(base + dLen + 1)
+			}
+		}
+	} else {
+		let zeros = fracDigits - dLen
+		let total = 2 + zeros + dLen
+		let base = dst.Len()
+		dst.Reserve(total)
+		fixed (dst) {
+			// SAFETY: `dst.Reserve(total)` ensures capacity >= `base + total`; `idx` in `[0, 24)`.
+			unsafe {
+				let dp = dst.AsPtr() + base
+				*dp = b'0'
+				*(dp + 1) = b'.'
+				var z = 0
+				for z < zeros {
+					*(dp + 2 + z) = b'0'
+					z += 1
+				}
+				var i = 0
+				for i < dLen {
+					*(dp + 2 + zeros + i) = buf[idx + i]
+					i += 1
+				}
+				dst.SetLen(base + total)
+			}
+		}
+	}
+}
+
+fun AppendFloatLiteralToList(dst: List[U8], f: F64) {
 	if f != f {
-		return "nan"
+		AppendRawStr(dst, "nan")
+		return
 	}
 	let posInf = 1.0 / 0.0
 	let negInf = -1.0 / 0.0
 	if f == posInf {
-		return "inf"
+		AppendRawStr(dst, "inf")
+		return
 	}
 	if f == negInf {
-		return "-inf"
+		AppendRawStr(dst, "-inf")
+		return
 	}
 	if f == 0.0 {
 		let bits = FloatToBits(f)
 		if (bits >> 63u64) != 0u64 {
-			return "-0.0"
+			AppendRawStr(dst, "-0.0")
+		} else {
+			AppendRawStr(dst, "0.0")
 		}
-		return "0.0"
+		return
 	}
 	let neg = f < 0.0
 	let mag = if neg { -f } else { f }
-	ExactFormatFloat(mag, neg)
+
+	// Fast exact whole-number float path (all integers in [1, 2^52) have ulp <= 0.5 and exp10 < 17).
+	if mag >= 1.0 && mag < 4503599627370496.0 {
+		let iv = mag as U64
+		if iv as F64 == mag {
+			if neg {
+				dst.Push(b'-')
+			}
+			AppendU64ToList(dst, iv)
+			AppendRawStr(dst, ".0")
+			return
+		}
+	}
+
+	// Fast exact short-decimal path (0.0001 <= mag < 1e8, 1..6 fractional digits):
+	// since ulp(1e8) < 1.5e-8 << 0.5e-6 and k is tested in strictly ascending order,
+	// the first exact round-trip (q as F64) / 10^k == mag is guaranteed shortest & identical to ExactFormatFloat.
+	if mag >= 0.0001 && mag < 100000000.0 {
+		var k = 1
+		for k <= 6 {
+			let p10 = POW10_F64[k]
+			let scaled = mag * p10
+			let q = (scaled + 0.5) as U64
+			if q > 0u64 && q % 10u64 != 0u64 && q <= 9007199254740991u64 {
+				if q as F64 / p10 == mag {
+					AppendFixedDecimalToList(dst, q, k, neg)
+					return
+				}
+			}
+			k += 1
+		}
+	}
+
+	AppendRawStr(dst, ExactFormatFloat(mag, neg))
 }
 
 fun IsArrayOfTablesValue(v: Value) -> Bool {
@@ -457,144 +529,176 @@ fun SortedKeys(m: Map[String, Value]) -> List[String] {
 	ks
 }
 
-fun FormatInlineValue(v: Value) -> String ! TomlError {
+fun AppendInlineValueToList(dst: List[U8], v: Value) -> Bool ! TomlError {
 	match v {
-		.Str(s) => FormatBasicString(s)
-		.Int(n) => .Ok(n.ToString())
-		.Float(f) => .Ok(FormatFloatLiteral(f))
-		.Bool(b) => .Ok(if b { "true" } else { "false" })
+		.Str(s) => AppendBasicStringToList(dst, s)
+		.Int(n) => {
+			AppendI64ToList(dst, n)
+			.Ok(true)
+		}
+		.Float(f) => {
+			AppendFloatLiteralToList(dst, f)
+			.Ok(true)
+		}
+		.Bool(b) => {
+			if b {
+				AppendRawStr(dst, "true")
+			} else {
+				AppendRawStr(dst, "false")
+			}
+			.Ok(true)
+		}
 		.Datetime(dt) => {
 			if !IsValidDatetime(dt) {
 				return .Err(TomlError.New(.InvalidInput, "invalid datetime value '" + dt + "'"))
 			}
-			.Ok(dt)
+			AppendRawStr(dst, dt)
+			.Ok(true)
 		}
 		.Array(items) => {
 			if items.Len() == 0 {
-				return .Ok("[]")
+				AppendRawStr(dst, "[]")
+				return .Ok(true)
 			}
-			let sb = StringBuilder.New()
-			sb.AppendByte(b'[')
+			dst.Push(b'[')
 			var i = 0
 			for i < items.Len() {
 				if i > 0 {
-					sb.Append(", ")
+					AppendRawStr(dst, ", ")
 				}
-				let ev = try FormatInlineValue(items[i])
-				sb.Append(ev)
+				_ = try AppendInlineValueToList(dst, items[i])
 				i += 1
 			}
-			sb.AppendByte(b']')
-			.Ok(sb.Build())
+			dst.Push(b']')
+			.Ok(true)
 		}
 		.Table(m) => {
 			let ks = SortedKeys(m)
 			if ks.Len() == 0 {
-				return .Ok("{}")
+				AppendRawStr(dst, "{}")
+				return .Ok(true)
 			}
-			let sb = StringBuilder.New()
-			sb.Append("{ ")
+			AppendRawStr(dst, "{ ")
 			var i = 0
 			for i < ks.Len() {
 				if i > 0 {
-					sb.Append(", ")
+					AppendRawStr(dst, ", ")
 				}
 				let k = ks[i]
-				let ek = try FormatKey(k)
-				sb.Append(ek)
-				sb.Append(" = ")
+				_ = try AppendKeyToList(dst, k)
+				AppendRawStr(dst, " = ")
 				if let .Some(cv) = m.Get(k) {
-					let ev = try FormatInlineValue(cv)
-					sb.Append(ev)
+					_ = try AppendInlineValueToList(dst, cv)
 				}
 				i += 1
 			}
-			sb.Append(" }")
-			.Ok(sb.Build())
+			AppendRawStr(dst, " }")
+			.Ok(true)
 		}
 	}
 }
 
-fun EmitTableSections(
-	sb: StringBuilder,
+fun EmitSectionHeaderToList(dst: List[U8], startLen: I64, prefix: List[String], isArrayElem: Bool) -> Bool ! TomlError {
+	if dst.Len() > startLen {
+		dst.Push(b'\n')
+	}
+	if isArrayElem {
+		AppendRawStr(dst, "[[")
+		_ = try AppendKeyPathToList(dst, prefix)
+		AppendRawStr(dst, "]]\n")
+	} else {
+		dst.Push(b'[')
+		_ = try AppendKeyPathToList(dst, prefix)
+		AppendRawStr(dst, "]\n")
+	}
+	.Ok(true)
+}
+
+fun EmitTableSectionsToList(
+	dst: List[U8],
+	startLen: I64,
 	tbl: Map[String, Value],
 	prefix: List[String],
 	forceHeader: Bool,
 	isArrayElem: Bool,
 ) -> Bool ! TomlError {
 	let ks = SortedKeys(tbl)
-	let scalarKeys: List[String] = []
-	let subtableKeys: List[String] = []
-	let aotKeys: List[String] = []
+	let hasPrefix = prefix.Len() > 0
+	var headerEmitted = false
+	if hasPrefix && (forceHeader || ks.Len() == 0) {
+		_ = try EmitSectionHeaderToList(dst, startLen, prefix, isArrayElem)
+		headerEmitted = true
+	}
 
+	var subtableKeys: ?List[String] = .None
+	var aotKeys: ?List[String] = .None
+
+	// Single pass over sorted keys: emit scalars directly and defer subtables/AoTs lazily.
 	for k in ks {
 		if let .Some(v) = tbl.Get(k) {
 			match v {
-				.Table(_) => subtableKeys.Push(k)
-				_ => {
-					if IsArrayOfTablesValue(v) {
-						aotKeys.Push(k)
-					} else {
-						scalarKeys.Push(k)
-					}
-				}
-			}
-		}
-	}
-
-	let needHeader = prefix.Len() > 0 && (forceHeader || scalarKeys.Len() > 0 || tbl.Len() == 0)
-	if needHeader {
-		if sb.Len() > 0 {
-			sb.AppendByte(b'\n')
-		}
-		let hdr = try FormatKeyPath(prefix)
-		if isArrayElem {
-			sb.Append("[[")
-			sb.Append(hdr)
-			sb.Append("]]\n")
-		} else {
-			sb.Append("[")
-			sb.Append(hdr)
-			sb.Append("]\n")
-		}
-	}
-
-	for k in scalarKeys {
-		if let .Some(v) = tbl.Get(k) {
-			let ek = try FormatKey(k)
-			let ev = try FormatInlineValue(v)
-			sb.Append(ek)
-			sb.Append(" = ")
-			sb.Append(ev)
-			sb.AppendByte(b'\n')
-		}
-	}
-
-	for k in subtableKeys {
-		if let .Some(v) = tbl.Get(k) {
-			if let .Table(subTbl) = v {
-				prefix.Push(k)
-				let ok = EmitTableSections(sb, subTbl, prefix, false, false)
-				_ = prefix.Pop()
-				_ = try ok
-			}
-		}
-	}
-
-	for k in aotKeys {
-		if let .Some(v) = tbl.Get(k) {
-			if let .Array(items) = v {
-				prefix.Push(k)
-				for item in items {
-					if let .Table(elemTbl) = item {
-						let ok = EmitTableSections(sb, elemTbl, prefix, true, true)
-						if let .Err(e) = ok {
-							_ = prefix.Pop()
-							return .Err(e)
+				.Table(_) => {
+					match subtableKeys {
+						.Some(sk) => sk.Push(k)
+						.None => {
+							let sk: List[String] = [k]
+							subtableKeys = .Some(sk)
 						}
 					}
 				}
-				_ = prefix.Pop()
+				_ => {
+					if IsArrayOfTablesValue(v) {
+						match aotKeys {
+							.Some(ak) => ak.Push(k)
+							.None => {
+								let ak: List[String] = [k]
+								aotKeys = .Some(ak)
+							}
+						}
+					} else {
+						if hasPrefix && !headerEmitted {
+							_ = try EmitSectionHeaderToList(dst, startLen, prefix, isArrayElem)
+							headerEmitted = true
+						}
+						_ = try AppendKeyToList(dst, k)
+						AppendRawStr(dst, " = ")
+						_ = try AppendInlineValueToList(dst, v)
+						dst.Push(b'\n')
+					}
+				}
+			}
+		}
+	}
+
+	if let .Some(sk) = subtableKeys {
+		for k in sk {
+			if let .Some(v) = tbl.Get(k) {
+				if let .Table(subTbl) = v {
+					prefix.Push(k)
+					let ok = EmitTableSectionsToList(dst, startLen, subTbl, prefix, false, false)
+					_ = prefix.Pop()
+					_ = try ok
+				}
+			}
+		}
+	}
+
+	if let .Some(ak) = aotKeys {
+		for k in ak {
+			if let .Some(v) = tbl.Get(k) {
+				if let .Array(items) = v {
+					prefix.Push(k)
+					for item in items {
+						if let .Table(elemTbl) = item {
+							let ok = EmitTableSectionsToList(dst, startLen, elemTbl, prefix, true, true)
+							if let .Err(e) = ok {
+								_ = prefix.Pop()
+								return .Err(e)
+							}
+						}
+					}
+					_ = prefix.Pop()
+				}
 			}
 		}
 	}
@@ -602,10 +706,25 @@ fun EmitTableSections(
 	.Ok(true)
 }
 
+/// Deterministically serializes a `Map[String, Value]` table into caller-supplied byte buffer `dst`, returning bytes appended.
+pub fun FormatTableInto(tbl: Map[String, Value], dst: List[U8]) -> I64 ! TomlError {
+	let startLen = dst.Len()
+	let rootPrefix: List[String] = List[String].WithCapacity(4)
+	match EmitTableSectionsToList(dst, startLen, tbl, rootPrefix, false, false) {
+		.Ok(_) => .Ok(dst.Len() - startLen)
+		.Err(e) => {
+			// SAFETY: `startLen <= dst.Len()`; truncating back restores `dst` on error.
+			unsafe {
+				dst.SetLen(startLen)
+			}
+			.Err(e)
+		}
+	}
+}
+
 /// Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
 pub fun FormatTable(tbl: Map[String, Value]) -> String ! TomlError {
-	let sb = StringBuilder.WithCapacity(1024)
-	let rootPrefix: List[String] = List[String].WithCapacity(4)
-	_ = try EmitTableSections(sb, tbl, rootPrefix, false, false)
-	.Ok(sb.Build())
+	let dst = List[U8].WithCapacity(1024)
+	_ = try FormatTableInto(tbl, dst)
+	.Ok(String.FromBytes(dst.AsSlice()))
 }

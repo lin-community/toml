@@ -2,7 +2,7 @@ import std.strings
 
 @NoGC
 fun IsValueDelim(b: U8) -> Bool {
-	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'#' || b == b',' || b == b']' || b == b'}'
+	VALUE_DELIM_LUT[b as I64] != 0u8
 }
 
 @NoGC
@@ -34,104 +34,129 @@ fun DaysInMonth(year: I64, month: I64) -> I64 {
 	0
 }
 
+// SAFETY: caller guarantees `sp` is valid for `[start, start + count)`.
 @NoGC
-fun ParseFixedDigits(s: String, start: I64, count: I64) -> I64 {
-	if start < 0 || count > s.Len() - start {
-		return -1
-	}
+unsafe fun ParseFixedDigitsPtr(sp: *U8, start: I64, count: I64) -> I64 {
 	var acc: I64 = 0
-	var i = 0
-	for i < count {
-		let b = s.ByteAt(start + i)
-		if !IsAsciiDigit(b) {
-			return -1
+	// SAFETY: caller guarantees `sp` is valid for `[start, start + count)`.
+	unsafe {
+		var i = 0
+		for i < count {
+			let b = *(sp + start + i)
+			if b < b'0' || b > b'9' {
+				return -1
+			}
+			acc = acc * 10 + (b - b'0') as I64
+			i += 1
 		}
-		acc = acc * 10 + (b - b'0') as I64
-		i += 1
 	}
 	acc
 }
 
+// SAFETY: caller guarantees `sp` is valid for `[0, end)` and `0 <= start <= end`.
 @NoGC
-fun ParseTimeComponent(s: String, start: I64) -> I64 {
-	if start + 8 > s.Len() {
-		return -1
-	}
-	if s.ByteAt(start + 2) != b':' || s.ByteAt(start + 5) != b':' {
-		return -1
-	}
-	let hh = ParseFixedDigits(s, start, 2)
-	let mm = ParseFixedDigits(s, start + 3, 2)
-	let ss = ParseFixedDigits(s, start + 6, 2)
-	if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
+unsafe fun ParseTimeComponentPtr(sp: *U8, start: I64, end: I64) -> I64 {
+	if start + 8 > end {
 		return -1
 	}
 	var idx = start + 8
-	if idx < s.Len() && s.ByteAt(idx) == b'.' {
-		idx += 1
-		let fracStart = idx
-		for idx < s.Len() && IsAsciiDigit(s.ByteAt(idx)) {
-			idx += 1
-		}
-		if idx == fracStart {
+	// SAFETY: caller guarantees `sp` is valid for `[start, end)` and `start + 8 <= end`.
+	unsafe {
+		if *(sp + start + 2) != b':' || *(sp + start + 5) != b':' {
 			return -1
+		}
+		let hh = ParseFixedDigitsPtr(sp, start, 2)
+		let mm = ParseFixedDigitsPtr(sp, start + 3, 2)
+		let ss = ParseFixedDigitsPtr(sp, start + 6, 2)
+		if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
+			return -1
+		}
+		if idx < end && *(sp + idx) == b'.' {
+			idx += 1
+			let fracStart = idx
+			for idx < end && IsAsciiDigit(*(sp + idx)) {
+				idx += 1
+			}
+			if idx == fracStart {
+				return -1
+			}
 		}
 	}
 	idx
 }
 
+// SAFETY: caller guarantees `sp` is valid for `[start, end)` and `0 <= start <= end`.
+@NoGC
+unsafe fun IsValidDatetimePtr(sp: *U8, start: I64, end: I64) -> Bool {
+	let n = end - start
+	// SAFETY: caller guarantees `sp` is valid for `[start, end)`.
+	unsafe {
+		if n >= 8 && *(sp + start + 2) == b':' {
+			return ParseTimeComponentPtr(sp, start, end) == end
+		}
+		if n < 10 || *(sp + start + 4) != b'-' || *(sp + start + 7) != b'-' {
+			return false
+		}
+		let year = ParseFixedDigitsPtr(sp, start, 4)
+		let month = ParseFixedDigitsPtr(sp, start + 5, 2)
+		let day = ParseFixedDigitsPtr(sp, start + 8, 2)
+		if year < 0 || month < 1 || month > 12 {
+			return false
+		}
+		let maxDay = DaysInMonth(year, month)
+		if day < 1 || day > maxDay {
+			return false
+		}
+		if n == 10 {
+			return true
+		}
+
+		let sep = *(sp + start + 10)
+		if sep != b'T' && sep != b't' && sep != b' ' {
+			return false
+		}
+		let afterTime = ParseTimeComponentPtr(sp, start + 11, end)
+		if afterTime < 0 {
+			return false
+		}
+		if afterTime == end {
+			return true
+		}
+
+		let tz = *(sp + afterTime)
+		if tz == b'Z' || tz == b'z' {
+			return afterTime + 1 == end
+		}
+		if tz == b'+' || tz == b'-' {
+			if afterTime + 6 != end {
+				return false
+			}
+			if *(sp + afterTime + 3) != b':' {
+				return false
+			}
+			let oh = ParseFixedDigitsPtr(sp, afterTime + 1, 2)
+			let om = ParseFixedDigitsPtr(sp, afterTime + 4, 2)
+			return oh >= 0 && oh <= 23 && om >= 0 && om <= 59
+		}
+	}
+	false
+}
+
 /// Returns `true` if `tok` is a valid TOML v1.0 RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, or Local Time.
 @NoGC
 pub fun IsValidDatetime(tok: String) -> Bool {
-	if tok.Len() >= 8 && tok.ByteAt(2) == b':' {
-		let endIdx = ParseTimeComponent(tok, 0)
-		return endIdx == tok.Len()
-	}
-	if tok.Len() < 10 || tok.ByteAt(4) != b'-' || tok.ByteAt(7) != b'-' {
+	let n = tok.Len()
+	if n < 8 {
 		return false
 	}
-	let year = ParseFixedDigits(tok, 0, 4)
-	let month = ParseFixedDigits(tok, 5, 2)
-	let day = ParseFixedDigits(tok, 8, 2)
-	if year < 0 || month < 1 || month > 12 {
-		return false
-	}
-	let maxDay = DaysInMonth(year, month)
-	if day < 1 || day > maxDay {
-		return false
-	}
-	if tok.Len() == 10 {
-		return true
-	}
-
-	let sep = tok.ByteAt(10)
-	if sep != b'T' && sep != b't' && sep != b' ' {
-		return false
-	}
-	let afterTime = ParseTimeComponent(tok, 11)
-	if afterTime < 0 {
-		return false
-	}
-	if afterTime == tok.Len() {
-		return true
-	}
-
-	let tz = tok.ByteAt(afterTime)
-	if tz == b'Z' || tz == b'z' {
-		return afterTime + 1 == tok.Len()
-	}
-	if tz == b'+' || tz == b'-' {
-		if afterTime + 6 != tok.Len() {
-			return false
+	var valid = false
+	fixed (tok) {
+		// SAFETY: `tok` is pinned by `fixed`; `tok.AsPtr()` is valid for `[0, n)`.
+		unsafe {
+			valid = IsValidDatetimePtr(tok.AsPtr(), 0, n)
 		}
-		if tok.ByteAt(afterTime + 3) != b':' {
-			return false
-		}
-		let oh = ParseFixedDigits(tok, afterTime + 1, 2)
-		let om = ParseFixedDigits(tok, afterTime + 4, 2)
-		return oh >= 0 && oh <= 23 && om >= 0 && om <= 59
 	}
-	false
+	valid
 }
 
 @NoGC
@@ -166,90 +191,142 @@ fun ValidateDigitUnderscoreRange(s: String, start: I64, end: I64, allowLeadingZe
 	true
 }
 
-fun ValidateDigitUnderscores(s: String, allowLeadingZero: Bool) -> Bool {
-	ValidateDigitUnderscoreRange(s, 0, s.Len(), allowLeadingZero)
-}
-
 fun FormatLineErr(lineNum: I64, msg: String) -> TomlError {
 	TomlError.New(.Parse, "line " + lineNum.ToString() + ": " + msg)
 }
 
-fun ParseRadixInt(digits: String, base: I64, lineNum: I64) -> Value ! TomlError {
-	if digits.Len() == 0 {
+fun ParseRadixIntSlice(s: String, start: I64, end: I64, base: I64, lineNum: I64) -> Value ! TomlError {
+	let n = end - start
+	if n <= 0 {
 		return .Err(FormatLineErr(lineNum, "missing digits after integer base prefix"))
 	}
-	if digits.ByteAt(0) == b'_' || digits.ByteAt(digits.Len() - 1) == b'_' {
+	var acc: I64 = 0
+	var errCode: I64 = 0 // 1=edge underscore, 2=double underscore, 3=bad digit, 4=overflow
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `[start, end)` is within `s`.
+		unsafe {
+			let sp = s.AsPtr()
+			if *(sp + start) == b'_' || *(sp + end - 1) == b'_' {
+				errCode = 1
+			} else {
+				let maxI64: I64 = 9223372036854775807
+				var prevUnderscore = false
+				var i = start
+				for i < end {
+					let b = *(sp + i)
+					if b == b'_' {
+						if prevUnderscore {
+							errCode = 2
+							break
+						}
+						prevUnderscore = true
+						i += 1
+						continue
+					}
+					prevUnderscore = false
+					var d: I64 = -1
+					if base == 16 {
+						d = HexVal(b)
+					} else if base == 8 {
+						if b >= b'0' && b <= b'7' {
+							d = (b - b'0') as I64
+						}
+					} else if base == 2 {
+						if b == b'0' || b == b'1' {
+							d = (b - b'0') as I64
+						}
+					}
+					if d < 0 {
+						errCode = 3
+						break
+					}
+					if acc > (maxI64 - d) / base {
+						errCode = 4
+						break
+					}
+					acc = acc * base + d
+					i += 1
+				}
+			}
+		}
+	}
+	if errCode == 1 {
 		return .Err(FormatLineErr(lineNum, "invalid leading or trailing underscore in integer"))
 	}
-	let maxI64: I64 = 9223372036854775807
-	var acc: I64 = 0
-	var prevUnderscore = false
-	var i = 0
-	for i < digits.Len() {
-		let b = digits.ByteAt(i)
-		if b == b'_' {
-			if prevUnderscore {
-				return .Err(FormatLineErr(lineNum, "consecutive underscores in integer"))
-			}
-			prevUnderscore = true
-			i += 1
-			continue
-		}
-		prevUnderscore = false
-		var d: I64 = -1
-		if base == 16 {
-			d = HexVal(b)
-		} else if base == 8 {
-			if b >= b'0' && b <= b'7' {
-				d = (b - b'0') as I64
-			}
-		} else if base == 2 {
-			if b == b'0' || b == b'1' {
-				d = (b - b'0') as I64
-			}
-		}
-		if d < 0 {
-			return .Err(FormatLineErr(lineNum, "invalid digit for base-" + base.ToString() + " integer"))
-		}
-		if acc > (maxI64 - d) / base {
-			return .Err(FormatLineErr(lineNum, "integer literal overflows I64"))
-		}
-		acc = acc * base + d
-		i += 1
+	if errCode == 2 {
+		return .Err(FormatLineErr(lineNum, "consecutive underscores in integer"))
+	}
+	if errCode == 3 {
+		return .Err(FormatLineErr(lineNum, "invalid digit for base-" + base.ToString() + " integer"))
+	}
+	if errCode == 4 {
+		return .Err(FormatLineErr(lineNum, "integer literal overflows I64"))
 	}
 	.Ok(.Int(acc))
 }
 
-fun ParseDecimalInt(tok: String, lineNum: I64) -> Value ! TomlError {
-	var start = 0
+fun ParseDecimalIntSlice(s: String, start: I64, end: I64, lineNum: I64) -> Value ! TomlError {
+	var acc: U64 = 0u64
 	var neg = false
-	if tok.ByteAt(0) == b'+' {
-		start = 1
-	} else if tok.ByteAt(0) == b'-' {
-		neg = true
-		start = 1
-	}
-	let end = tok.Len()
-	if !ValidateDigitUnderscoreRange(tok, start, end, false) {
-		return .Err(FormatLineErr(lineNum, "invalid integer literal '" + tok + "'"))
-	}
-	let limit: U64 = if neg {
-		0x8000000000000000u64
-	} else {
-		0x7FFFFFFFFFFFFFFFu64
-	}
-	var acc: U64 = 0
-	var i = start
-	for i < end {
-		let b = tok.ByteAt(i)
-		if b != b'_' {
-			let d = (b - b'0') as U64
-			if acc > (limit - d) / 10u64 {
-				return .Err(FormatLineErr(lineNum, "integer literal overflows I64: '" + tok + "'"))
+	var errCode: I64 = 0 // 1=invalid, 2=overflow
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `[start, end)` is within `s`.
+		unsafe {
+			let sp = s.AsPtr()
+			var p = start
+			let b0 = *(sp + p)
+			if b0 == b'+' {
+				p += 1
+			} else if b0 == b'-' {
+				neg = true
+				p += 1
 			}
-			acc = acc * 10u64 + d
+			if p >= end {
+				errCode = 1
+			} else {
+				let first = *(sp + p)
+				let last = *(sp + end - 1)
+				if !IsAsciiDigit(first) || !IsAsciiDigit(last) || (first == b'0' && end - p > 1) {
+					errCode = 1
+				} else {
+					let limit: U64 = if neg {
+						0x8000000000000000u64
+					} else {
+						0x7FFFFFFFFFFFFFFFu64
+					}
+					var prevUnderscore = false
+					var i = p
+					for i < end {
+						let b = *(sp + i)
+						if b == b'_' {
+							if prevUnderscore {
+								errCode = 1
+								break
+							}
+							prevUnderscore = true
+						} else if b >= b'0' && b <= b'9' {
+							prevUnderscore = false
+							let d = (b - b'0') as U64
+							if acc > (limit - d) / 10u64 {
+								errCode = 2
+								break
+							}
+							acc = acc * 10u64 + d
+						} else {
+							errCode = 1
+							break
+						}
+						i += 1
+					}
+				}
+			}
 		}
-		i += 1
+	}
+	if errCode == 1 {
+		return .Err(FormatLineErr(lineNum, "invalid integer literal '" + s[start..end] + "'"))
+	}
+	if errCode == 2 {
+		return .Err(FormatLineErr(lineNum, "integer literal overflows I64: '" + s[start..end] + "'"))
 	}
 	if !neg {
 		return .Ok(.Int(acc as I64))
@@ -317,7 +394,7 @@ fun Big2Mul5Pow(limbs: List[U64], exp: I64) {
 }
 
 fun Big2Copy(a: List[U64]) -> List[U64] {
-	let out: List[U64] = []
+	let out: List[U64] = List[U64].WithCapacity(a.Len())
 	var i = 0
 	for i < a.Len() {
 		out.Push(a[i])
@@ -409,7 +486,7 @@ fun Big2SubShift(a: List[U64], b: List[U64], shift: I64) {
 fun Big2ShiftLeftCopy(a: List[U64], shift: I64) -> List[U64] {
 	let limbShift = shift / 32
 	let bitShift = (shift % 32) as U64
-	let out: List[U64] = []
+	let out: List[U64] = List[U64].WithCapacity(limbShift + a.Len() + 1)
 	var i = 0
 	for i < limbShift {
 		out.Push(0u64)

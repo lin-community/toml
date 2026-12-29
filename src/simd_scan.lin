@@ -1,0 +1,643 @@
+import core.bits
+import core.mem
+import core.simd
+
+// 256-entry lookup table: 1 for valid TOML bare key bytes [A-Za-z0-9_-], 0 otherwise.
+const BARE_KEY_LUT: Array[U8, 256] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+	1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+// '-' = 45
+// '0'..'9'
+// 'A'..'O'
+// 'P'..'Z', '_' = 95
+// 'a'..'o'
+// 'p'..'z'
+
+// 256-entry lookup table: 1 for value delimiters (' ', '\t', '\n', '\r', '#', ',', ']', '}'), 0 otherwise.
+const VALUE_DELIM_LUT: Array[U8, 256] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+// '\t'=9, '\n'=10, '\r'=13
+// ' '=32, '#'=35, ','=44
+// ']'=93
+// '}'=125
+
+// Exact IEEE-754 double-precision powers of 10 from 10^0 through 10^22 (all 23 are exact in binary64).
+const POW10_F64: Array[F64, 23] = [
+	1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+	1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+const HEX_UPPER_DIGITS: Array[U8, 16] = [
+	b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
+]
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+@NoGC
+unsafe fun ScanBasicStrPtr(sp: *U8, pos: I64, n: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+	unsafe {
+		if n - p >= 16 {
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vQuote = simd.U8x16.Splat(b'"')
+			let vSlash = simd.U8x16.Splat(b'\\')
+			let vDel = simd.U8x16.Splat(0x7F as U8)
+			for p + 16 <= n {
+				let v = simd.U8x16.Load(sp + p)
+				let m = v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vQuote) | v.EqMask(vSlash) | v.EqMask(vDel)
+				if m != 0u32 {
+					let idx = p + bits.TrailingZeros32(m) as I64
+					if *(sp + idx) == b'\t' {
+						p = idx + 1
+						continue
+					}
+					return idx
+				}
+				p += 16
+			}
+		}
+		for p < n {
+			let b = *(sp + p)
+			if b == b'"' || b == b'\\' || b == 0x7F as U8 || (b < 0x20 as U8 && b != b'\t') {
+				return p
+			}
+			p += 1
+		}
+	}
+	n
+}
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+@NoGC
+unsafe fun ScanLiteralStrPtr(sp: *U8, pos: I64, n: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+	unsafe {
+		if n - p >= 16 {
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vQuote = simd.U8x16.Splat(b'\'')
+			let vDel = simd.U8x16.Splat(0x7F as U8)
+			for p + 16 <= n {
+				let v = simd.U8x16.Load(sp + p)
+				let m = v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vQuote) | v.EqMask(vDel)
+				if m != 0u32 {
+					let idx = p + bits.TrailingZeros32(m) as I64
+					if *(sp + idx) == b'\t' {
+						p = idx + 1
+						continue
+					}
+					return idx
+				}
+				p += 16
+			}
+		}
+		for p < n {
+			let b = *(sp + p)
+			if b == b'\'' || b == 0x7F as U8 || (b < 0x20 as U8 && b != b'\t') {
+				return p
+			}
+			p += 1
+		}
+	}
+	n
+}
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+@NoGC
+unsafe fun ScanCommentPtr(sp: *U8, pos: I64, n: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+	unsafe {
+		if n - p >= 16 {
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vDel = simd.U8x16.Splat(0x7F as U8)
+			for p + 16 <= n {
+				let v = simd.U8x16.Load(sp + p)
+				let m = v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vDel)
+				if m != 0u32 {
+					let idx = p + bits.TrailingZeros32(m) as I64
+					if *(sp + idx) == b'\t' {
+						p = idx + 1
+						continue
+					}
+					return idx
+				}
+				p += 16
+			}
+		}
+		for p < n {
+			let b = *(sp + p)
+			if b == 0x7F as U8 || (b < 0x20 as U8 && b != b'\t') {
+				return p
+			}
+			p += 1
+		}
+	}
+	n
+}
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+// Returns index of first byte needing escaping OR non-ASCII (>= 0x80) in a formatted TOML basic string, or `n` if pure safe ASCII.
+@NoGC
+unsafe fun ScanFormatBasicStrAsciiPtr(sp: *U8, pos: I64, n: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+	unsafe {
+		if n - p >= 16 {
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vQuote = simd.U8x16.Splat(b'"')
+			let vSlash = simd.U8x16.Splat(b'\\')
+			let vDel = simd.U8x16.Splat(0x7F as U8)
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			for p + 16 <= n {
+				let v = simd.U8x16.Load(sp + p)
+				let nonAscii = ~v.BitAnd(vHi).EqMask(vZero) & 0xFFFFu32
+				let m = nonAscii | v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vQuote) | v.EqMask(vSlash) | v.EqMask(vDel)
+				if m != 0u32 {
+					return p + bits.TrailingZeros32(m) as I64
+				}
+				p += 16
+			}
+		}
+		for p < n {
+			let b = *(sp + p)
+			if b >= 0x7F as U8 || b < 0x20 as U8 || b == b'"' || b == b'\\' {
+				return p
+			}
+			p += 1
+		}
+	}
+	n
+}
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+// Returns index of first byte needing escaping in a formatted TOML basic string, or `n` if none.
+@NoGC
+unsafe fun ScanFormatBasicStrPtr(sp: *U8, pos: I64, n: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+	unsafe {
+		if n - p >= 16 {
+			let vCtrl = simd.U8x16.Splat(0x1F as U8)
+			let vQuote = simd.U8x16.Splat(b'"')
+			let vSlash = simd.U8x16.Splat(b'\\')
+			let vDel = simd.U8x16.Splat(0x7F as U8)
+			for p + 16 <= n {
+				let v = simd.U8x16.Load(sp + p)
+				let m = v.Max(vCtrl).EqMask(vCtrl) | v.EqMask(vQuote) | v.EqMask(vSlash) | v.EqMask(vDel)
+				if m != 0u32 {
+					return p + bits.TrailingZeros32(m) as I64
+				}
+				p += 16
+			}
+		}
+		for p < n {
+			let b = *(sp + p)
+			if b < 0x20 as U8 || b == 0x7F as U8 || b == b'"' || b == b'\\' {
+				return p
+			}
+			p += 1
+		}
+	}
+	n
+}
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+@NoGC
+unsafe fun ScanBareKeyPtr(sp: *U8, pos: I64, n: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+	unsafe {
+		for p < n && BARE_KEY_LUT[*(sp + p) as I64] != 0u8 {
+			p += 1
+		}
+	}
+	p
+}
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+@NoGC
+unsafe fun ScanValueEndPtr(sp: *U8, pos: I64, n: I64) -> I64 {
+	var p = pos
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)` and `0 <= pos <= n`.
+	unsafe {
+		for p < n && VALUE_DELIM_LUT[*(sp + p) as I64] == 0u8 {
+			p += 1
+		}
+	}
+	p
+}
+
+// SAFETY: caller guarantees `sp` is valid for `[0, n)`.
+// Fast SIMD ASCII scan returning the first index with high bit set, or `n` if pure ASCII.
+@NoGC
+unsafe fun FindNonAsciiSimdPtr(sp: *U8, n: I64) -> I64 {
+	var p = 0
+	// SAFETY: caller guarantees `sp` is valid for `[0, n)`.
+	unsafe {
+		if n >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			for p + 64 <= n {
+				let v0 = simd.U8x16.Load(sp + p)
+				let v1 = simd.U8x16.Load(sp + p + 16)
+				let v2 = simd.U8x16.Load(sp + p + 32)
+				let v3 = simd.U8x16.Load(sp + p + 48)
+				let combined = v0.BitOr(v1).BitOr(v2.BitOr(v3))
+				if combined.BitAnd(vHi).EqMask(vZero) != 0xFFFFu32 {
+					break
+				}
+				p += 64
+			}
+			for p + 16 <= n {
+				let v = simd.U8x16.Load(sp + p)
+				let m = v.BitAnd(vHi).EqMask(vZero)
+				if m != 0xFFFFu32 {
+					return p + bits.TrailingZeros32(~m & 0xFFFFu32) as I64
+				}
+				p += 16
+			}
+		}
+		for p < n {
+			if *(sp + p) >= 0x80 as U8 {
+				return p
+			}
+			p += 1
+		}
+	}
+	n
+}
+
+// Validates UTF-8 using a 64-byte SIMD ASCII fast path before checking any multi-byte tail.
+fun IsValidUtf8Fast(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return true
+	}
+	var nonAscii = n
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `s.AsPtr()` is valid for `[0, n)`.
+		unsafe {
+			nonAscii = FindNonAsciiSimdPtr(s.AsPtr(), n)
+		}
+	}
+	if nonAscii == n {
+		return true
+	}
+	s[nonAscii..n].IsValidUtf8()
+}
+
+// Validates UTF-8 on a raw `Slice[U8]` using a 64-byte SIMD ASCII fast path.
+@NoGC
+fun IsValidUtf8SliceFast(src: Slice[U8]) -> Bool {
+	let n = src.Len()
+	if n == 0 {
+		return true
+	}
+	var ok = true
+	fixed (src) {
+		// SAFETY: `src` is pinned by `fixed`; `src.AsPtr()` is valid for `[0, n)`.
+		unsafe {
+			let sp = src.AsPtr()
+			var p = FindNonAsciiSimdPtr(sp, n)
+			for p < n {
+				let b0 = *(sp + p)
+				if b0 < 0x80 as U8 {
+					p += 1
+					continue
+				}
+				if b0 >= 0xC2 as U8 && b0 <= 0xDF as U8 {
+					if p + 1 >= n {
+						ok = false
+						break
+					}
+					let b1 = *(sp + p + 1)
+					if (b1 & (0xC0 as U8)) != 0x80 as U8 {
+						ok = false
+						break
+					}
+					p += 2
+				} else if b0 >= 0xE0 as U8 && b0 <= 0xEF as U8 {
+					if p + 2 >= n {
+						ok = false
+						break
+					}
+					let b1 = *(sp + p + 1)
+					let b2 = *(sp + p + 2)
+					if (b1 & (0xC0 as U8)) != 0x80 as U8 || (b2 & (0xC0 as U8)) != 0x80 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xE0 as U8 && b1 < 0xA0 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xED as U8 && b1 >= 0xA0 as U8 {
+						ok = false
+						break
+					}
+					p += 3
+				} else if b0 >= 0xF0 as U8 && b0 <= 0xF4 as U8 {
+					if p + 3 >= n {
+						ok = false
+						break
+					}
+					let b1 = *(sp + p + 1)
+					let b2 = *(sp + p + 2)
+					let b3 = *(sp + p + 3)
+					if (b1 & (0xC0 as U8)) != 0x80 as U8 ||
+							(b2 & (0xC0 as U8)) != 0x80 as U8 || (b3 & (0xC0 as U8)) != 0x80 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xF0 as U8 && b1 < 0x90 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xF4 as U8 && b1 > 0x8F as U8 {
+						ok = false
+						break
+					}
+					p += 4
+				} else {
+					ok = false
+					break
+				}
+			}
+		}
+	}
+	ok
+}
+
+fun AppendRawByte(dst: List[U8], b: U8) {
+	dst.Push(b)
+}
+
+fun AppendRawStr(dst: List[U8], s: String) {
+	let n = s.Len()
+	if n == 0 {
+		return
+	}
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, s) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; both buffers are pinned by `fixed`.
+		unsafe {
+			let dp = dst.AsPtr() + base
+			let sp = s.AsPtr()
+			if n <= 16 {
+				var i = 0
+				for i < n {
+					*(dp + i) = *(sp + i)
+					i += 1
+				}
+			} else {
+				mem.Copy(dp, sp, n)
+			}
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+fun AppendRawSubstr(dst: List[U8], s: String, start: I64, end: I64) {
+	let n = end - start
+	if n <= 0 {
+		return
+	}
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, s) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; `[start, end)` is within `s`.
+		unsafe {
+			let dp = dst.AsPtr() + base
+			let sp = s.AsPtr() + start
+			if n <= 16 {
+				var i = 0
+				for i < n {
+					*(dp + i) = *(sp + i)
+					i += 1
+				}
+			} else {
+				mem.Copy(dp, sp, n)
+			}
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+fun AppendCharUtf8(dst: List[U8], ch: Char) {
+	let cp = ch.Code() as U32
+	if cp < 0x80u32 {
+		dst.Push(cp as U8)
+	} else if cp < 0x800u32 {
+		dst.Push((0xC0u32 | (cp >> 6u32)) as U8)
+		dst.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+	} else if cp < 0x10000u32 {
+		dst.Push((0xE0u32 | (cp >> 12u32)) as U8)
+		dst.Push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as U8)
+		dst.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+	} else {
+		dst.Push((0xF0u32 | (cp >> 18u32)) as U8)
+		dst.Push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)) as U8)
+		dst.Push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as U8)
+		dst.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+	}
+}
+
+fun AppendU64ToList(dst: List[U8], v: U64) {
+	if v == 0u64 {
+		dst.Push(b'0')
+		return
+	}
+	var buf: Array[U8, 24] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
+	var cur = v
+	var idx = 24
+	for cur > 0u64 {
+		idx -= 1
+		buf[idx] = (b'0' as U64 + cur % 10u64) as U8
+		cur = cur / 10u64
+	}
+	let n = 24 - idx
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst) {
+		// SAFETY: `dst.Reserve(n)` ensures capacity >= `base + n`; `idx` is in `[0, 24)`.
+		unsafe {
+			let dp = dst.AsPtr() + base
+			var i = 0
+			for i < n {
+				*(dp + i) = buf[idx + i]
+				i += 1
+			}
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+fun AppendI64ToList(dst: List[U8], v: I64) {
+	if v == 0 {
+		dst.Push(b'0')
+		return
+	}
+	var mag: U64 = 0u64
+	if v < 0 {
+		dst.Push(b'-')
+		if v == 0x8000000000000000u64 as I64 {
+			mag = 0x8000000000000000u64
+		} else {
+			mag = (0 - v) as U64
+		}
+	} else {
+		mag = v as U64
+	}
+	AppendU64ToList(dst, mag)
+}
+
+fun AppendBasicStringToList(dst: List[U8], s: String) -> Bool ! TomlError {
+	let n = s.Len()
+	var stop = n
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `s.AsPtr()` is valid for `[0, n)`.
+		unsafe {
+			stop = ScanFormatBasicStrAsciiPtr(s.AsPtr(), 0, n)
+		}
+	}
+	if stop == n {
+		// Pure ASCII with zero escape characters: UTF-8 valid & bulk copy in one pass.
+		let base = dst.Len()
+		dst.Reserve(n + 2)
+		fixed (dst, s) {
+			// SAFETY: `dst.Reserve(n + 2)` ensures capacity >= `base + n + 2`; both buffers pinned.
+			unsafe {
+				let dp = dst.AsPtr() + base
+				*dp = b'"'
+				if n > 0 {
+					let sp = s.AsPtr()
+					if n <= 16 {
+						var i = 0
+						for i < n {
+							*(dp + 1 + i) = *(sp + i)
+							i += 1
+						}
+					} else {
+						mem.Copy(dp + 1, sp, n)
+					}
+				}
+				*(dp + 1 + n) = b'"'
+				dst.SetLen(base + n + 2)
+			}
+		}
+		return .Ok(true)
+	}
+	// If stopped at non-ASCII byte, validate UTF-8 from `stop` onward and find first escape byte.
+	var firstSpecial = stop
+	if s.ByteAt(stop) >= 0x80 as U8 {
+		if !s[stop..n].IsValidUtf8() {
+			return .Err(TomlError.New(.InvalidInput, "string contains invalid UTF-8"))
+		}
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `stop` is in `[0, n)`.
+			unsafe {
+				firstSpecial = ScanFormatBasicStrPtr(s.AsPtr(), stop, n)
+			}
+		}
+		if firstSpecial == n {
+			let base = dst.Len()
+			dst.Reserve(n + 2)
+			fixed (dst, s) {
+				// SAFETY: `dst.Reserve(n + 2)` ensures capacity >= `base + n + 2`; both buffers pinned.
+				unsafe {
+					let dp = dst.AsPtr() + base
+					*dp = b'"'
+					mem.Copy(dp + 1, s.AsPtr(), n)
+					*(dp + 1 + n) = b'"'
+					dst.SetLen(base + n + 2)
+				}
+			}
+			return .Ok(true)
+		}
+	} else {
+		// Stopped at an escape byte before any non-ASCII; validate remaining bytes for UTF-8.
+		if !IsValidUtf8Fast(s[stop + 1..n]) {
+			return .Err(TomlError.New(.InvalidInput, "string contains invalid UTF-8"))
+		}
+	}
+	dst.Reserve(n + 8)
+	dst.Push(b'"')
+	var segStart = 0
+	var pos = firstSpecial
+	for pos < n {
+		if pos > segStart {
+			AppendRawSubstr(dst, s, segStart, pos)
+		}
+		let b = s.ByteAt(pos)
+		if b == 0x08 as U8 {
+			AppendRawStr(dst, "\\b")
+		} else if b == b'\t' {
+			AppendRawStr(dst, "\\t")
+		} else if b == b'\n' {
+			AppendRawStr(dst, "\\n")
+		} else if b == 0x0C as U8 {
+			AppendRawStr(dst, "\\f")
+		} else if b == b'\r' {
+			AppendRawStr(dst, "\\r")
+		} else if b == b'"' {
+			AppendRawStr(dst, #"\""#)
+		} else if b == b'\\' {
+			AppendRawStr(dst, #"\\"#)
+		} else {
+			let v = b as I64
+			AppendRawStr(dst, "\\u00")
+			dst.Push(HEX_UPPER_DIGITS[(v >> 4) & 15])
+			dst.Push(HEX_UPPER_DIGITS[v & 15])
+		}
+		segStart = pos + 1
+		if segStart >= n {
+			break
+		}
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n)`.
+			unsafe {
+				pos = ScanFormatBasicStrPtr(s.AsPtr(), segStart, n)
+			}
+		}
+	}
+	if n > segStart {
+		AppendRawSubstr(dst, s, segStart, n)
+	}
+	dst.Push(b'"')
+	.Ok(true)
+}

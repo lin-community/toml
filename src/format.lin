@@ -7,3 +7,11 @@ pub fun Format(val: Value) -> String ! TomlError {
 		_ => .Err(TomlError.New(.InvalidInput, "top-level value to Format must be Value.Table"))
 	}
 }
+
+/// Deterministically serializes a root `Value.Table` document into caller-supplied byte buffer `dst`, returning bytes appended.
+pub fun FormatInto(val: Value, dst: List[U8]) -> I64 ! TomlError {
+	match val {
+		.Table(tbl) => FormatTableInto(tbl, dst)
+		_ => .Err(TomlError.New(.InvalidInput, "top-level value to FormatInto must be Value.Table"))
+	}
+}

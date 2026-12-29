@@ -892,3 +892,141 @@ fun TestConcurrentTomlParseAndFormatRace(t: ^testing.Test) {
 		i += 1
 	}
 }
+
+@Test
+fun TestParseSliceFormatIntoAndSimdBoundaries(t: ^testing.Test) {
+	// 1. ParseSlice & ParseTableSlice with UTF-8 BOM and valid UTF-8
+	let sample = #"﻿[meta]\#nname = "0123456789abcdef_long_simd_value_0123456789abcdef"\#n"# +
+		"lit = '0123456789abcdef\tliteral_across_16b_boundary_0123456789abcdef'\n" +
+		#"escaped = "0123456789abcdef\n\"quoted\"\t\\tail_0123456789abcdef"\#n"# +
+		#"unicode = "0123456789abcdef中文🚀0123456789abcdef"\#n"# +
+		"# 0123456789abcdef\tcomment spanning 64+ bytes 0123456789abcdef0123456789abcdef\n" +
+		"ml_lit = '''0123456789abcdef_multiline_literal_fast_path_0123456789abcdef'''''\n" +
+		"ml_basic = \"\"\"\n0123456789abcdef\\nline2\r\n0123456789abcdef\"\"\"\"\n" +
+		"nums = [0, 1, -42, 123456789012345678, 9223372036854775807, -9223372036854775808]\n" +
+		"floats = [0.0, -0.0, 0.0001, 0.1, 0.25, 1.625, 3.14, 42.0, 9999999.999999, 3.141592653589793, 6.626e-34]\n"
+
+	let docSlice = match ParseSlice(sample.Bytes()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseSlice failed: " + e.ToString())
+			.Table([:])
+		}
+	}
+	let docStr = MustParse(t, sample)
+	t.Assert(docSlice.Equals(docStr), "ParseSlice must match Parse identically")
+	t.Equal(docSlice.GetStringOr("meta.ml_lit", ""), "0123456789abcdef_multiline_literal_fast_path_0123456789abcdef''")
+	t.Equal(docSlice.GetStringOr("meta.ml_basic", ""), "0123456789abcdef\nline2\n0123456789abcdef\"")
+
+	let tblSlice: Map[String, Value] = match ParseTableSlice(sample.Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("ParseTableSlice failed: " + e.ToString())
+			[:]
+		}
+	}
+	t.Assert(Value.Table(tblSlice).Equals(docStr), "ParseTableSlice must match Parse")
+
+	// 2. FormatInto & FormatTableInto exact match + buffer reuse + error rollback
+	let expectedFmt = match Format(docStr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			""
+		}
+	}
+	let dst: List[U8] = List[U8].WithCapacity(256)
+	dst.Push(b'#')
+	dst.Push(b'\n')
+	let written = match FormatInto(docStr, dst) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("FormatInto failed: " + e.ToString())
+			0
+		}
+	}
+	t.Equal(written, expectedFmt.Len())
+	t.Equal(String.FromBytes(dst.AsSlice()), "#\n" + expectedFmt)
+
+	// Error rollback must preserve existing prefix bytes in `dst`
+	let beforeErrLen = dst.Len()
+	match FormatInto(.Int(1), dst) {
+		.Ok(_) => t.Fail("expected FormatInto on non-table to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.InvalidInput)
+			t.Equal(dst.Len(), beforeErrLen)
+		}
+	}
+	let badDtTbl: Map[String, Value] = [:]
+	badDtTbl.Set("a_ok", .Str("hello"))
+	badDtTbl.Set("z_bad", .Datetime("bad-date"))
+	match FormatTableInto(badDtTbl, dst) {
+		.Ok(_) => t.Fail("expected FormatTableInto on invalid datetime to fail")
+		.Err(e) => {
+			t.Equal(e.kind, TomlErrorKind.InvalidInput)
+			t.Equal(dst.Len(), beforeErrLen)
+		}
+	}
+
+	// 3. ParseSlice fail-closed malformed UTF-8 across SIMD 16/64-byte boundaries
+	let pad = "a = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	let badSeqs: List[List[U8]] = [
+		[0xFFu8], [0xC0u8, 0xAFu8], [0xE0u8, 0x80u8, 0xAFu8], [0xEDu8, 0xA0u8, 0x80u8],
+		[0xF4u8, 0x90u8, 0x80u8, 0x80u8], [0xE2u8, 0x82u8],
+	]
+	// invalid byte
+	// overlong 2-byte
+	// overlong 3-byte
+	// UTF-16 surrogate U+D800
+	// above U+10FFFF
+	// truncated 3-byte
+	for seq in badSeqs {
+		let buf: List[U8] = List[U8].WithCapacity(pad.Len() + seq.Len() + 2)
+		for b in pad.Bytes() {
+			buf.Push(b)
+		}
+		for b in seq {
+			buf.Push(b)
+		}
+		buf.Push(b'"')
+		buf.Push(b'\n')
+		match ParseSlice(buf.AsSlice()) {
+			.Ok(_) => t.Fail("expected ParseSlice to reject malformed UTF-8")
+			.Err(e) => t.Equal(e.kind, TomlErrorKind.InvalidInput)
+		}
+	}
+
+	// 4. Control character rejection at SIMD offsets 0, 15, 16, 17, 31, 32
+	let offsets = [0, 15, 16, 17, 31, 32]
+	for off in offsets {
+		let prefix = "x".Repeat(off)
+		ExpectParseErrLine(t, "s = \"" + prefix + "\x01tail\"\n", 1, "ctrl in basic string at " + off.ToString())
+		ExpectParseErrLine(t, "s = \"" + prefix + "\x7Ftail\"\n", 1, "DEL in basic string at " + off.ToString())
+		ExpectParseErrLine(t, "s = '" + prefix + "\x01tail'\n", 1, "ctrl in literal string at " + off.ToString())
+		ExpectParseErrLine(t, "a = 1 # " + prefix + "\x07tail\n", 1, "ctrl in comment at " + off.ToString())
+		ExpectParseErrLine(t, "a = 1 # " + prefix + "\rtail\n", 1, "bare CR in comment at " + off.ToString())
+	}
+}
+
+@Test
+fun TestFloatFastPathMatchesExactFormatFloat(t: ^testing.Test) {
+	let vals: List[F64] = [
+		0.0001, 0.00009999, 0.001, 0.01, 0.1, 0.25, 0.37, 0.5, 0.75, 1.0, 1.25, 1.5, 1.625, 2.0,
+		3.14, 3.141592653589793, 10.0, 42.0, 100.0, 1000000.0, 9999999.999999, 12345678.5,
+		1.0000000000000002, 4503599627370495.0, 4503599627370496.0, 1e16, 1e17, 6.626e-34,
+		2.2250738585072014e-308, 1.7976931348623157e308,
+	]
+	for v in vals {
+		let posDst: List[U8] = List[U8].WithCapacity(32)
+		AppendFloatLiteralToList(posDst, v)
+		let fastPos = String.FromBytes(posDst.AsSlice())
+		let exactPos = ExactFormatFloat(v, false)
+		t.Equal(fastPos, exactPos, "positive float mismatch for " + exactPos)
+
+		let negDst: List[U8] = List[U8].WithCapacity(32)
+		AppendFloatLiteralToList(negDst, -v)
+		let fastNeg = String.FromBytes(negDst.AsSlice())
+		let exactNeg = ExactFormatFloat(v, true)
+		t.Equal(fastNeg, exactNeg, "negative float mismatch for " + exactNeg)
+	}
+}

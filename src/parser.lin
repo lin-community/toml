@@ -1,103 +1,122 @@
 import std.strings
 
 def Parser {
-	fun MaterializeVal(self, bv: BuildVal) -> Value {
-		match bv {
-			.Leaf(v) => v
-			.StaticArr(items) => {
-				let out: List[Value] = List[Value].WithCapacity(items.Len())
-				for item in items {
-					out.Push(self.MaterializeVal(item))
-				}
-				.Array(out)
-			}
-			.Tbl(tid) => .Table(self.MaterializeTable(tid))
-			.ArrOfTbls(tids) => {
-				let out: List[Value] = List[Value].WithCapacity(tids.Len())
-				for tid in tids {
-					out.Push(.Table(self.MaterializeTable(tid)))
-				}
-				.Array(out)
-			}
-		}
-	}
-
-	fun MaterializeTable(self, tid: I64) -> Map[String, Value] {
-		let srcTbl = self.tables[tid]
-		let out: Map[String, Value] = Map[String, Value].WithCapacity(srcTbl.entries.Len())
-		let ks = srcTbl.entries.Keys()
-		for k in ks {
-			if let .Some(bv) = srcTbl.entries.Get(k) {
-				out.Set(k, self.MaterializeVal(bv))
-			}
-		}
-		out
-	}
-
 	fun ParseDocument(var self) -> Map[String, Value] ! TomlError {
 		var currentTid = 0
 		var currentScopeId = 0
-		for self.pos < self.src.Len() {
+		let s = self.src
+		let n = s.Len()
+		for self.pos < n {
 			_ = try self.SkipWsCommentsAndNewlines()
-			if self.pos >= self.src.Len() {
+			if self.pos >= n {
 				break
 			}
 
 			let stmtLine = self.line
-			if self.src.ByteAt(self.pos) == b'[' {
-				if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'[' {
+			if s.ByteAt(self.pos) == b'[' {
+				if self.pos + 1 < n && s.ByteAt(self.pos + 1) == b'[' {
 					self.pos += 2
-					let path = try self.ParseDottedKey()
+					let firstKey = try self.ParseSimpleKey()
 					self.SkipWs()
-					if self.pos + 1 >= self.src.Len() || self.src.ByteAt(self.pos) != b']' ||
-							self.src.ByteAt(self.pos + 1) != b']' {
-						return .Err(FormatLineErr(self.line, "expected closing ']]' for array of tables header"))
+					if self.pos + 1 < n && s.ByteAt(self.pos) == b']' && s.ByteAt(self.pos + 1) == b']' {
+						self.pos += 2
+						_ = try self.ExpectEndOfStatement()
+						currentTid = try self.OpenSingleArrayOfTablesHeader(firstKey, stmtLine)
+						currentScopeId = self.AllocScopeId()
+					} else {
+						let path = try self.ParseDottedKeyTail(firstKey)
+						self.SkipWs()
+						if self.pos + 1 >= n || s.ByteAt(self.pos) != b']' || s.ByteAt(self.pos + 1) != b']' {
+							return .Err(FormatLineErr(self.line, "expected closing ']]' for array of tables header"))
+						}
+						self.pos += 2
+						_ = try self.ExpectEndOfStatement()
+						currentTid = try self.OpenArrayOfTablesHeader(path, stmtLine)
+						currentScopeId = self.AllocScopeId()
 					}
-					self.pos += 2
-					_ = try self.ExpectEndOfStatement()
-					currentTid = try self.OpenArrayOfTablesHeader(path, stmtLine)
-					currentScopeId = self.AllocScopeId()
 				} else {
 					self.pos += 1
-					let path = try self.ParseDottedKey()
+					let firstKey = try self.ParseSimpleKey()
 					self.SkipWs()
-					if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b']' {
-						return .Err(FormatLineErr(self.line, "expected closing ']' for table header"))
+					if self.pos < n && s.ByteAt(self.pos) == b']' {
+						self.pos += 1
+						_ = try self.ExpectEndOfStatement()
+						currentTid = try self.OpenSingleTableHeader(firstKey, stmtLine)
+						currentScopeId = self.AllocScopeId()
+					} else {
+						let path = try self.ParseDottedKeyTail(firstKey)
+						self.SkipWs()
+						if self.pos >= n || s.ByteAt(self.pos) != b']' {
+							return .Err(FormatLineErr(self.line, "expected closing ']' for table header"))
+						}
+						self.pos += 1
+						_ = try self.ExpectEndOfStatement()
+						currentTid = try self.OpenTableHeader(path, stmtLine)
+						currentScopeId = self.AllocScopeId()
 					}
-					self.pos += 1
-					_ = try self.ExpectEndOfStatement()
-					currentTid = try self.OpenTableHeader(path, stmtLine)
-					currentScopeId = self.AllocScopeId()
 				}
 			} else {
-				let keyPath = try self.ParseDottedKey()
+				let firstKey = try self.ParseSimpleKey()
 				self.SkipWs()
-				if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'=' {
-					return .Err(FormatLineErr(self.line, "expected '=' after key"))
+				if self.pos < n && s.ByteAt(self.pos) == b'=' {
+					// Fast path: single non-dotted key (no List[String] allocation).
+					self.pos += 1
+					let curDepth = self.tables[currentTid].depth
+					let val = try self.ParseValue(curDepth)
+					_ = try self.ExpectEndOfStatement()
+					if curDepth + 1 > MAX_NESTING_DEPTH {
+						return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
+					}
+					let targetMap = self.tables[currentTid].map
+					if targetMap.Has(firstKey) {
+						return .Err(FormatLineErr(stmtLine, "duplicate key '" + firstKey + "'"))
+					}
+					targetMap.Set(firstKey, val)
+				} else {
+					let keyPath = try self.ParseDottedKeyTail(firstKey)
+					self.SkipWs()
+					if self.pos >= n || s.ByteAt(self.pos) != b'=' {
+						return .Err(FormatLineErr(self.line, "expected '=' after key"))
+					}
+					self.pos += 1
+					let targetDepth = self.tables[currentTid].depth + keyPath.Len() - 1
+					let val = try self.ParseValue(targetDepth)
+					_ = try self.ExpectEndOfStatement()
+					_ = try self.InsertDottedKey(currentTid, currentScopeId, keyPath, val, stmtLine)
 				}
-				self.pos += 1
-				let targetDepth = self.tables[currentTid].depth + keyPath.Len() - 1
-				let val = try self.ParseValue(targetDepth)
-				_ = try self.ExpectEndOfStatement()
-				_ = try self.InsertDottedKey(currentTid, currentScopeId, keyPath, val, stmtLine)
 			}
 		}
-		.Ok(self.MaterializeTable(0))
+		.Ok(self.tables[0].map)
 	}
 }
 
 /// Parses a TOML v1.0 document string into its root `Map[String, Value]` table.
 pub fun ParseTable(src: String) -> Map[String, Value] ! TomlError {
-	if !src.IsValidUtf8() {
+	if !IsValidUtf8Fast(src) {
 		return .Err(TomlError.New(.InvalidInput, "line 1: input is not valid UTF-8"))
 	}
 	var p = Parser.New(src)
 	p.ParseDocument()
 }
 
+/// Parses a TOML v1.0 document from raw UTF-8 bytes into its root `Map[String, Value]` table.
+pub fun ParseTableSlice(src: Slice[U8]) -> Map[String, Value] ! TomlError {
+	if !IsValidUtf8SliceFast(src) {
+		return .Err(TomlError.New(.InvalidInput, "line 1: input is not valid UTF-8"))
+	}
+	var p = Parser.New(String.FromBytes(src))
+	p.ParseDocument()
+}
+
 /// Parses a TOML v1.0 document string into a `Value.Table` AST node.
 pub fun Parse(src: String) -> Value ! TomlError {
 	let tbl = try ParseTable(src)
+	.Ok(.Table(tbl))
+}
+
+/// Parses a TOML v1.0 document from raw UTF-8 bytes into a `Value.Table` AST node.
+pub fun ParseSlice(src: Slice[U8]) -> Value ! TomlError {
+	let tbl = try ParseTableSlice(src)
 	.Ok(.Table(tbl))
 }
 

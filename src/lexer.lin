@@ -5,27 +5,39 @@ def Parser {
 		let startLine = self.line
 		self.pos += 3 // '"""'
 		_ = try self.ConsumeNewline()
-		let n = self.src.Len()
-		let sb = StringBuilder.New()
-		var segStart = self.pos
+		let s = self.src
+		let n = s.Len()
+		let out = List[U8].WithCapacity(64)
 		for self.pos < n {
-			let b = self.src.ByteAt(self.pos)
-			if b == b'"' {
-				if self.pos > segStart {
-					sb.Append(self.src[segStart..self.pos])
+			let segStart = self.pos
+			var stop = segStart
+			fixed (s) {
+				// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n]`.
+				unsafe {
+					stop = ScanBasicStrPtr(s.AsPtr(), segStart, n)
 				}
+			}
+			if stop > segStart {
+				AppendRawSubstr(out, s, segStart, stop)
+			}
+			if stop >= n {
+				self.pos = n
+				return .Err(FormatLineErr(startLine, "unterminated multiline basic string"))
+			}
+			self.pos = stop
+			let b = s.ByteAt(stop)
+			if b == b'"' {
 				var qCount = 0
-				for self.pos + qCount < n && self.src.ByteAt(self.pos + qCount) == b'"' && qCount < 6 {
+				for self.pos + qCount < n && s.ByteAt(self.pos + qCount) == b'"' && qCount < 6 {
 					qCount += 1
 				}
 				if qCount < 3 {
 					var qi = 0
 					for qi < qCount {
-						sb.AppendByte(b'"')
+						out.Push(b'"')
 						qi += 1
 					}
 					self.pos += qCount
-					segStart = self.pos
 					continue
 				}
 				if qCount >= 6 {
@@ -33,48 +45,33 @@ def Parser {
 				}
 				var extra = 0
 				for extra < qCount - 3 {
-					sb.AppendByte(b'"')
+					out.Push(b'"')
 					extra += 1
 				}
 				self.pos += qCount
-				return .Ok(sb.Build())
+				return .Ok(String.FromBytes(out.AsSlice()))
 			}
 			if b == b'\\' {
-				if self.pos > segStart {
-					sb.Append(self.src[segStart..self.pos])
-				}
 				self.pos += 1
-				_ = try self.AppendEscape(sb, true)
-				segStart = self.pos
+				_ = try self.AppendEscapeToList(out, true)
 				continue
 			}
 			if b == b'\n' {
-				if self.pos > segStart {
-					sb.Append(self.src[segStart..self.pos])
-				}
-				sb.AppendByte(b'\n')
+				out.Push(b'\n')
 				self.pos += 1
 				self.line += 1
-				segStart = self.pos
 				continue
 			}
 			if b == b'\r' {
-				if self.pos + 1 < n && self.src.ByteAt(self.pos + 1) == b'\n' {
-					if self.pos > segStart {
-						sb.Append(self.src[segStart..self.pos])
-					}
-					sb.AppendByte(b'\n')
+				if self.pos + 1 < n && s.ByteAt(self.pos + 1) == b'\n' {
+					out.Push(b'\n')
 					self.pos += 2
 					self.line += 1
-					segStart = self.pos
 					continue
 				}
 				return .Err(FormatLineErr(self.line, "bare carriage return in multiline basic string"))
 			}
-			if IsDisallowedMultilineCtrl(b) {
-				return .Err(FormatLineErr(self.line, "invalid control character in multiline basic string"))
-			}
-			self.pos += 1
+			return .Err(FormatLineErr(self.line, "invalid control character in multiline basic string"))
 		}
 		.Err(FormatLineErr(startLine, "unterminated multiline basic string"))
 	}
@@ -82,51 +79,94 @@ def Parser {
 	fun ParseLiteralString(var self) -> String ! TomlError {
 		let startLine = self.line
 		self.pos += 1 // '\''
-		let n = self.src.Len()
+		let s = self.src
+		let n = s.Len()
 		let contentStart = self.pos
-		for self.pos < n {
-			let b = self.src.ByteAt(self.pos)
-			if b == b'\'' {
-				let end = self.pos
-				self.pos += 1
-				return .Ok(self.src[contentStart..end])
+		var stop = contentStart
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `contentStart` is in `[0, n]`.
+			unsafe {
+				stop = ScanLiteralStrPtr(s.AsPtr(), contentStart, n)
 			}
-			if b == b'\n' || b == b'\r' {
-				return .Err(FormatLineErr(self.line, "unterminated single-line literal string"))
-			}
-			if IsDisallowedSingleLineCtrl(b) {
-				return .Err(FormatLineErr(self.line, "invalid control character in literal string"))
-			}
-			self.pos += 1
 		}
-		.Err(FormatLineErr(startLine, "unterminated literal string"))
+		if stop >= n {
+			self.pos = n
+			return .Err(FormatLineErr(startLine, "unterminated literal string"))
+		}
+		let b = s.ByteAt(stop)
+		if b == b'\'' {
+			self.pos = stop + 1
+			return .Ok(s[contentStart..stop])
+		}
+		self.pos = stop
+		if b == b'\n' || b == b'\r' {
+			return .Err(FormatLineErr(self.line, "unterminated single-line literal string"))
+		}
+		.Err(FormatLineErr(self.line, "invalid control character in literal string"))
 	}
 
 	fun ParseMultilineLiteralString(var self) -> String ! TomlError {
 		let startLine = self.line
 		self.pos += 3 // '''
 		_ = try self.ConsumeNewline()
-		let n = self.src.Len()
-		let sb = StringBuilder.New()
-		var segStart = self.pos
+		let s = self.src
+		let n = s.Len()
+		// Fast path: single-line or clean multiline literal without CRLF or embedded triple quotes
+		let firstStart = self.pos
+		var firstStop = firstStart
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `firstStart` is in `[0, n]`.
+			unsafe {
+				firstStop = ScanLiteralStrPtr(s.AsPtr(), firstStart, n)
+			}
+		}
+		if firstStop < n && s.ByteAt(firstStop) == b'\'' {
+			var qCount = 0
+			for firstStop + qCount < n && s.ByteAt(firstStop + qCount) == b'\'' && qCount < 6 {
+				qCount += 1
+			}
+			if qCount >= 3 && qCount < 6 {
+				let endSlice = firstStop + (qCount - 3)
+				self.pos = firstStop + qCount
+				return .Ok(s[firstStart..endSlice])
+			}
+			if qCount >= 6 {
+				self.pos = firstStop
+				return .Err(FormatLineErr(self.line, "too many consecutive single quotes in multiline literal string"))
+			}
+		}
+
+		let out = List[U8].WithCapacity(64)
 		for self.pos < n {
-			let b = self.src.ByteAt(self.pos)
-			if b == b'\'' {
-				if self.pos > segStart {
-					sb.Append(self.src[segStart..self.pos])
+			let segStart = self.pos
+			var stop = segStart
+			fixed (s) {
+				// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n]`.
+				unsafe {
+					stop = ScanLiteralStrPtr(s.AsPtr(), segStart, n)
 				}
+			}
+			if stop > segStart {
+				AppendRawSubstr(out, s, segStart, stop)
+			}
+			if stop >= n {
+				self.pos = n
+				return .Err(FormatLineErr(startLine, "unterminated multiline literal string"))
+			}
+			self.pos = stop
+			let b = s.ByteAt(stop)
+			if b == b'\'' {
 				var qCount = 0
-				for self.pos + qCount < n && self.src.ByteAt(self.pos + qCount) == b'\'' && qCount < 6 {
+				for self.pos + qCount < n && s.ByteAt(self.pos + qCount) == b'\'' && qCount < 6 {
 					qCount += 1
 				}
 				if qCount < 3 {
 					var qi = 0
 					for qi < qCount {
-						sb.AppendByte(b'\'')
+						out.Push(b'\'')
 						qi += 1
 					}
 					self.pos += qCount
-					segStart = self.pos
 					continue
 				}
 				if qCount >= 6 {
@@ -134,39 +174,28 @@ def Parser {
 				}
 				var extra = 0
 				for extra < qCount - 3 {
-					sb.AppendByte(b'\'')
+					out.Push(b'\'')
 					extra += 1
 				}
 				self.pos += qCount
-				return .Ok(sb.Build())
+				return .Ok(String.FromBytes(out.AsSlice()))
 			}
 			if b == b'\n' {
-				if self.pos > segStart {
-					sb.Append(self.src[segStart..self.pos])
-				}
-				sb.AppendByte(b'\n')
+				out.Push(b'\n')
 				self.pos += 1
 				self.line += 1
-				segStart = self.pos
 				continue
 			}
 			if b == b'\r' {
-				if self.pos + 1 < n && self.src.ByteAt(self.pos + 1) == b'\n' {
-					if self.pos > segStart {
-						sb.Append(self.src[segStart..self.pos])
-					}
-					sb.AppendByte(b'\n')
+				if self.pos + 1 < n && s.ByteAt(self.pos + 1) == b'\n' {
+					out.Push(b'\n')
 					self.pos += 2
 					self.line += 1
-					segStart = self.pos
 					continue
 				}
 				return .Err(FormatLineErr(self.line, "bare carriage return in multiline literal string"))
 			}
-			if IsDisallowedMultilineCtrl(b) {
-				return .Err(FormatLineErr(self.line, "invalid control character in multiline literal string"))
-			}
-			self.pos += 1
+			return .Err(FormatLineErr(self.line, "invalid control character in multiline literal string"))
 		}
 		.Err(FormatLineErr(startLine, "unterminated multiline literal string"))
 	}
@@ -179,6 +208,18 @@ def Parser {
 			return .Err(FormatLineErr(self.line, "expected key"))
 		}
 		let b = s.ByteAt(self.pos)
+		if BARE_KEY_LUT[b as I64] != 0u8 {
+			let start = self.pos
+			var p = start
+			fixed (s) {
+				// SAFETY: `s` is pinned by `fixed`; `start` is in `[0, n)`.
+				unsafe {
+					p = ScanBareKeyPtr(s.AsPtr(), start + 1, n)
+				}
+			}
+			self.pos = p
+			return .Ok(s[start..p])
+		}
 		if b == b'"' {
 			if n - self.pos >= 3 && s.ByteAt(self.pos + 1) == b'"' && s.ByteAt(self.pos + 2) == b'"' {
 				return .Err(FormatLineErr(self.line, "multiline basic strings are not allowed as keys"))
@@ -191,30 +232,17 @@ def Parser {
 			}
 			return self.ParseLiteralString()
 		}
-		if IsBareKeyChar(b) {
-			let start = self.pos
-			var p = start
-			fixed (s) {
-				unsafe {
-					let sp = s.AsPtr()
-					for p < n && IsBareKeyChar(*(sp + p)) {
-						p += 1
-					}
-				}
-			}
-			self.pos = p
-			return .Ok(s[start..p])
-		}
 		.Err(FormatLineErr(self.line, "unexpected character in key"))
 	}
 
 	fun ParseDottedKey(var self) -> List[String] ! TomlError {
-		let parts: List[String] = []
 		let first = try self.ParseSimpleKey()
-		parts.Push(first)
-		for self.pos < self.src.Len() {
+		let parts: List[String] = [first]
+		let s = self.src
+		let n = s.Len()
+		for self.pos < n {
 			self.SkipWs()
-			if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'.' {
+			if self.pos < n && s.ByteAt(self.pos) == b'.' {
 				if parts.Len() >= MAX_NESTING_DEPTH {
 					return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 				}
@@ -228,51 +256,58 @@ def Parser {
 		.Ok(parts)
 	}
 
-	fun SealInlineTableRecursive(var self, tid: I64) {
-		var tbl = self.tables[tid]
-		tbl.state = .InlineSealed
-		self.tables.Set(tid, tbl)
-		let ks = tbl.entries.Keys()
-		for k in ks {
-			if let .Some(v) = tbl.entries.Get(k) {
-				match v {
-					.Tbl(childTid) => self.SealInlineTableRecursive(childTid)
-					_ => {}
+	fun ParseDottedKeyTail(var self, first: String) -> List[String] ! TomlError {
+		let parts: List[String] = [first]
+		let s = self.src
+		let n = s.Len()
+		for self.pos < n {
+			self.SkipWs()
+			if self.pos < n && s.ByteAt(self.pos) == b'.' {
+				if parts.Len() >= MAX_NESTING_DEPTH {
+					return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 				}
+				self.pos += 1
+				let nextKey = try self.ParseSimpleKey()
+				parts.Push(nextKey)
+			} else {
+				break
 			}
 		}
+		.Ok(parts)
 	}
 
-	fun ParseArray(var self, depth: I64) -> BuildVal ! TomlError {
+	fun ParseArray(var self, depth: I64) -> Value ! TomlError {
 		if depth > MAX_NESTING_DEPTH {
 			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 		}
 		let startLine = self.line
+		let s = self.src
+		let n = s.Len()
 		self.pos += 1 // '['
-		let items: List[BuildVal] = []
+		let items: List[Value] = List[Value].WithCapacity(4)
 		_ = try self.SkipWsCommentsAndNewlines()
-		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b']' {
+		if self.pos < n && s.ByteAt(self.pos) == b']' {
 			self.pos += 1
-			return .Ok(.StaticArr(items))
+			return .Ok(.Array(items))
 		}
-		for self.pos < self.src.Len() {
+		for self.pos < n {
 			let elem = try self.ParseValue(depth)
 			items.Push(elem)
 			_ = try self.SkipWsCommentsAndNewlines()
-			if self.pos >= self.src.Len() {
+			if self.pos >= n {
 				return .Err(FormatLineErr(startLine, "unterminated array"))
 			}
-			let b = self.src.ByteAt(self.pos)
+			let b = s.ByteAt(self.pos)
 			if b == b',' {
 				self.pos += 1
 				_ = try self.SkipWsCommentsAndNewlines()
-				if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b']' {
+				if self.pos < n && s.ByteAt(self.pos) == b']' {
 					self.pos += 1
-					return .Ok(.StaticArr(items))
+					return .Ok(.Array(items))
 				}
 			} else if b == b']' {
 				self.pos += 1
-				return .Ok(.StaticArr(items))
+				return .Ok(.Array(items))
 			} else {
 				return .Err(FormatLineErr(self.line, "expected ',' or ']' in array"))
 			}
@@ -280,47 +315,66 @@ def Parser {
 		.Err(FormatLineErr(startLine, "unterminated array"))
 	}
 
-	fun ParseInlineTable(var self, depth: I64) -> BuildVal ! TomlError {
+	fun ParseInlineTable(var self, depth: I64) -> Value ! TomlError {
 		if depth > MAX_NESTING_DEPTH {
 			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 		}
 		let startLine = self.line
+		let s = self.src
+		let n = s.Len()
 		self.pos += 1 // '{'
 		let scopeId = self.AllocScopeId()
-		let tid = self.NewTable(.DottedOpen(scopeId), depth)
+		let tid = self.NewTable(.DottedOpen(scopeId), depth, 4)
 		self.SkipWs()
-		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'}' {
+		if self.pos < n && s.ByteAt(self.pos) == b'}' {
 			self.pos += 1
-			self.SealInlineTableRecursive(tid)
-			return .Ok(.Tbl(tid))
+			return .Ok(.Table(self.tables[tid].map))
 		}
-		for self.pos < self.src.Len() {
+		for self.pos < n {
 			let keyLine = self.line
-			let keyPath = try self.ParseDottedKey()
+			let firstKey = try self.ParseSimpleKey()
 			self.SkipWs()
-			if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'=' {
-				return .Err(FormatLineErr(self.line, "expected '=' after key in inline table"))
+			if self.pos < n && s.ByteAt(self.pos) == b'=' {
+				// Fast path: single non-dotted key in inline table (no List[String] allocation).
+				self.pos += 1
+				self.SkipWs()
+				let val = try self.ParseValue(depth)
+				if depth + 1 > MAX_NESTING_DEPTH {
+					return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
+				}
+				let m = self.tables[tid].map
+				if m.Has(firstKey) {
+					return .Err(FormatLineErr(keyLine, "duplicate key '" + firstKey + "'"))
+				}
+				m.Set(firstKey, val)
+			} else {
+				let keyPath = try self.ParseDottedKeyTail(firstKey)
+				self.SkipWs()
+				if self.pos >= n || s.ByteAt(self.pos) != b'=' {
+					return .Err(FormatLineErr(self.line, "expected '=' after key in inline table"))
+				}
+				self.pos += 1
+				self.SkipWs()
+				let targetDepth = depth + keyPath.Len() - 1
+				let val = try self.ParseValue(targetDepth)
+				_ = try self.InsertDottedKey(tid, scopeId, keyPath, val, keyLine)
 			}
-			self.pos += 1
 			self.SkipWs()
-			let targetDepth = depth + keyPath.Len() - 1
-			let val = try self.ParseValue(targetDepth)
-			_ = try self.InsertDottedKey(tid, scopeId, keyPath, val, keyLine)
-			self.SkipWs()
-			if self.pos >= self.src.Len() {
+			if self.pos >= n {
 				return .Err(FormatLineErr(startLine, "unterminated inline table"))
 			}
-			let nextB = self.src.ByteAt(self.pos)
+			let nextB = s.ByteAt(self.pos)
 			if nextB == b',' {
 				self.pos += 1
 				self.SkipWs()
-				if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'}' {
+				if self.pos < n && s.ByteAt(self.pos) == b'}' {
 					return .Err(FormatLineErr(self.line, "trailing comma is not allowed in inline tables"))
 				}
 			} else if nextB == b'}' {
 				self.pos += 1
-				self.SealInlineTableRecursive(tid)
-				return .Ok(.Tbl(tid))
+				// Inline tables are not registered in their parent's `children` map,
+				// so they are permanently sealed against any subsequent extension.
+				return .Ok(.Table(self.tables[tid].map))
 			} else if nextB == b'\n' || nextB == b'\r' {
 				return .Err(FormatLineErr(self.line, "newlines are not allowed inside inline tables"))
 			} else {
@@ -330,32 +384,32 @@ def Parser {
 		.Err(FormatLineErr(startLine, "unterminated inline table"))
 	}
 
-	fun ParseValue(var self, depth: I64) -> BuildVal ! TomlError {
+	fun ParseValue(var self, depth: I64) -> Value ! TomlError {
 		if depth > MAX_NESTING_DEPTH {
 			return .Err(TomlError.New(.LimitExceeded, "nesting depth exceeds limit"))
 		}
 		self.SkipWs()
-		if self.pos >= self.src.Len() {
+		let s = self.src
+		let n = s.Len()
+		if self.pos >= n {
 			return .Err(FormatLineErr(self.line, "expected value"))
 		}
-		let b = self.src.ByteAt(self.pos)
+		let b = s.ByteAt(self.pos)
 		if b == b'"' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'"' &&
-					self.src.ByteAt(self.pos + 2) == b'"' {
-				let s = try self.ParseMultilineBasicString()
-				return .Ok(.Leaf(.Str(s)))
+			if self.pos + 2 < n && s.ByteAt(self.pos + 1) == b'"' && s.ByteAt(self.pos + 2) == b'"' {
+				let strVal = try self.ParseMultilineBasicString()
+				return .Ok(.Str(strVal))
 			}
-			let s = try self.ParseBasicString()
-			return .Ok(.Leaf(.Str(s)))
+			let strVal = try self.ParseBasicString()
+			return .Ok(.Str(strVal))
 		}
 		if b == b'\'' {
-			if self.pos + 2 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b'\'' &&
-					self.src.ByteAt(self.pos + 2) == b'\'' {
-				let s = try self.ParseMultilineLiteralString()
-				return .Ok(.Leaf(.Str(s)))
+			if self.pos + 2 < n && s.ByteAt(self.pos + 1) == b'\'' && s.ByteAt(self.pos + 2) == b'\'' {
+				let strVal = try self.ParseMultilineLiteralString()
+				return .Ok(.Str(strVal))
 			}
-			let s = try self.ParseLiteralString()
-			return .Ok(.Leaf(.Str(s)))
+			let strVal = try self.ParseLiteralString()
+			return .Ok(.Str(strVal))
 		}
 		if b == b'[' {
 			return self.ParseArray(depth + 1)
@@ -366,37 +420,23 @@ def Parser {
 
 		let tokLine = self.line
 		let start = self.pos
-		let s = self.src
-		let n = s.Len()
 		var p = start
 		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `start` is in `[0, n)`.
 			unsafe {
 				let sp = s.AsPtr()
-				for p < n && !IsValueDelim(*(sp + p)) {
-					p += 1
+				p = ScanValueEndPtr(sp, start, n)
+				let firstPartLen = p - start
+				if firstPartLen == 10 && *(sp + start + 4) == b'-' && *(sp + start + 7) == b'-' {
+					if n - p >= 4 && *(sp + p) == b' ' && IsAsciiDigit(*(sp + p + 1)) &&
+							IsAsciiDigit(*(sp + p + 2)) && *(sp + p + 3) == b':' {
+						p = ScanValueEndPtr(sp, p + 1, n)
+					}
 				}
 			}
 		}
 		self.pos = p
-		let firstPartLen = p - start
-		if firstPartLen == 10 && s.ByteAt(start + 4) == b'-' && s.ByteAt(start + 7) == b'-' {
-			if n - p >= 4 && s.ByteAt(p) == b' ' && IsAsciiDigit(s.ByteAt(p + 1)) &&
-					IsAsciiDigit(s.ByteAt(p + 2)) && s.ByteAt(p + 3) == b':' {
-				p += 1
-				fixed (s) {
-					unsafe {
-						let sp = s.AsPtr()
-						for p < n && !IsValueDelim(*(sp + p)) {
-							p += 1
-						}
-					}
-				}
-				self.pos = p
-			}
-		}
-		let tok = s[start..self.pos]
-		let scalar = try ClassifyAndParseScalar(tok, tokLine)
-		.Ok(.Leaf(scalar))
+		ClassifyAndParseScalarAt(s, start, p, tokLine)
 	}
 
 	fun TraverseHeaderPrefix(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
@@ -408,33 +448,42 @@ def Parser {
 		var i = 0
 		for i < path.Len() - 1 {
 			let seg = path[i]
-			var curTbl = self.tables[curTid]
-			match curTbl.entries.Get(seg) {
-				.None => {
-					let childTid = self.NewTable(.ImplicitHeader, curTbl.depth + 1)
-					curTbl = self.tables[curTid]
-					curTbl.entries.Set(seg, .Tbl(childTid))
-					self.tables.Set(curTid, curTbl)
-					curTid = childTid
+			let curTbl = self.tables[curTid]
+			var foundChild = false
+			var nextTid = -1
+			if let .Some(cm) = curTbl.children {
+				if let .Some(ck) = cm.Get(seg) {
+					foundChild = true
+					match ck {
+						.SubTable(childTid) => {
+							nextTid = childTid
+						}
+						.ArrayOfTables(lastElemTid) => {
+							nextTid = lastElemTid
+						}
+					}
 				}
-				.Some(existing) => {
-					match existing {
-						.Tbl(childTid) => {
-							let childTbl = self.tables[childTid]
-							match childTbl.state {
-								.InlineSealed => {
-									return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
-								}
-								_ => {
-									curTid = childTid
-								}
+			}
+			if foundChild {
+				curTid = nextTid
+			} else {
+				match curTbl.map.Get(seg) {
+					.None => {
+						let childTid = self.NewTable(.ImplicitHeader, curTbl.depth + 1, 4)
+						let childMap = self.tables[childTid].map
+						self.tables[curTid].map.Set(seg, .Table(childMap))
+						let cm = self.EnsureChildrenMap(curTid)
+						cm.Set(seg, .SubTable(childTid))
+						curTid = childTid
+					}
+					.Some(existing) => {
+						match existing {
+							.Table(_) => {
+								return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
 							}
-						}
-						.ArrOfTbls(tids) => {
-							curTid = tids[tids.Len() - 1]
-						}
-						_ => {
-							return .Err(FormatLineErr(lineNum, "cannot define subtable under non-table key '" + seg + "'"))
+							_ => {
+								return .Err(FormatLineErr(lineNum, "cannot define subtable under non-table key '" + seg + "'"))
+							}
 						}
 					}
 				}
@@ -444,34 +493,124 @@ def Parser {
 		.Ok(curTid)
 	}
 
-	fun OpenTableHeader(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
-		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
-		let target = path[path.Len() - 1]
-		var parentTbl = self.tables[parentTid]
-		match parentTbl.entries.Get(target) {
-			.None => {
-				let newTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1)
-				parentTbl = self.tables[parentTid]
-				parentTbl.entries.Set(target, .Tbl(newTid))
-				self.tables.Set(parentTid, parentTbl)
-				.Ok(newTid)
-			}
-			.Some(existing) => {
-				match existing {
-					.Tbl(childTid) => {
+	fun OpenSingleTableHeader(var self, target: String, lineNum: I64) -> I64 ! TomlError {
+		let parentTbl = self.tables[0]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.SubTable(childTid) => {
 						var childTbl = self.tables[childTid]
 						match childTbl.state {
 							.ImplicitHeader => {
 								childTbl.state = .ExplicitHeader
 								self.tables.Set(childTid, childTbl)
-								.Ok(childTid)
+								return .Ok(childTid)
 							}
-							_ => .Err(FormatLineErr(
-								lineNum,
-								"duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'",
-							))
+							_ => {
+								return .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + target + "'"))
+							}
 						}
 					}
+					.ArrayOfTables(_) => {
+						return .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as a table"))
+					}
+				}
+			}
+		}
+		match parentTbl.map.Get(target) {
+			.None => {
+				let newTid = self.NewTable(.ExplicitHeader, 1, 8)
+				let newMap = self.tables[newTid].map
+				self.tables[0].map.Set(target, .Table(newMap))
+				let cm = self.EnsureChildrenMap(0)
+				cm.Set(target, .SubTable(newTid))
+				.Ok(newTid)
+			}
+			.Some(existing) => {
+				match existing {
+					.Table(_) => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + target + "'"))
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as a table"))
+				}
+			}
+		}
+	}
+
+	fun OpenSingleArrayOfTablesHeader(var self, target: String, lineNum: I64) -> I64 ! TomlError {
+		let parentTbl = self.tables[0]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.ArrayOfTables(_) => {
+						let elemTid = self.NewTable(.ExplicitHeader, 1, 8)
+						let elemMap = self.tables[elemTid].map
+						if let .Some(existingVal) = self.tables[0].map.Get(target) {
+							if let .Array(arr) = existingVal {
+								arr.Push(.Table(elemMap))
+							}
+						}
+						cm.Set(target, .ArrayOfTables(elemTid))
+						return .Ok(elemTid)
+					}
+					.SubTable(_) => {
+						return .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as an array of tables"))
+					}
+				}
+			}
+		}
+		if parentTbl.map.Has(target) {
+			return .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as an array of tables"))
+		}
+		let elemTid = self.NewTable(.ExplicitHeader, 1, 8)
+		let elemMap = self.tables[elemTid].map
+		let arr: List[Value] = List[Value].WithCapacity(4)
+		arr.Push(.Table(elemMap))
+		self.tables[0].map.Set(target, .Array(arr))
+		let cm = self.EnsureChildrenMap(0)
+		cm.Set(target, .ArrayOfTables(elemTid))
+		.Ok(elemTid)
+	}
+
+	fun OpenTableHeader(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
+		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
+		let target = path[path.Len() - 1]
+		let parentTbl = self.tables[parentTid]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.SubTable(childTid) => {
+						var childTbl = self.tables[childTid]
+						match childTbl.state {
+							.ImplicitHeader => {
+								childTbl.state = .ExplicitHeader
+								self.tables.Set(childTid, childTbl)
+								return .Ok(childTid)
+							}
+							_ => {
+								return .Err(FormatLineErr(
+									lineNum,
+									"duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'",
+								))
+							}
+						}
+					}
+					.ArrayOfTables(_) => {
+						return .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as a table"))
+					}
+				}
+			}
+		}
+		match parentTbl.map.Get(target) {
+			.None => {
+				let newTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1, 8)
+				let newMap = self.tables[newTid].map
+				self.tables[parentTid].map.Set(target, .Table(newMap))
+				let cm = self.EnsureChildrenMap(parentTid)
+				cm.Set(target, .SubTable(newTid))
+				.Ok(newTid)
+			}
+			.Some(existing) => {
+				match existing {
+					.Table(_) => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'"))
 					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as a table"))
 				}
 			}
@@ -481,33 +620,41 @@ def Parser {
 	fun OpenArrayOfTablesHeader(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
 		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
 		let target = path[path.Len() - 1]
-		var parentTbl = self.tables[parentTid]
-		match parentTbl.entries.Get(target) {
-			.None => {
-				let elemTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1)
-				let tids: List[I64] = [elemTid]
-				parentTbl = self.tables[parentTid]
-				parentTbl.entries.Set(target, .ArrOfTbls(tids))
-				self.tables.Set(parentTid, parentTbl)
-				.Ok(elemTid)
-			}
-			.Some(existing) => {
-				match existing {
-					.ArrOfTbls(tids) => {
-						let elemTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1)
-						tids.Push(elemTid)
-						parentTbl = self.tables[parentTid]
-						parentTbl.entries.Set(target, .ArrOfTbls(tids))
-						self.tables.Set(parentTid, parentTbl)
-						.Ok(elemTid)
+		let parentTbl = self.tables[parentTid]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.ArrayOfTables(_) => {
+						let elemTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1, 8)
+						let elemMap = self.tables[elemTid].map
+						if let .Some(existingVal) = self.tables[parentTid].map.Get(target) {
+							if let .Array(arr) = existingVal {
+								arr.Push(.Table(elemMap))
+							}
+						}
+						cm.Set(target, .ArrayOfTables(elemTid))
+						return .Ok(elemTid)
 					}
-					_ => .Err(FormatLineErr(
-						lineNum,
-						"cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables",
-					))
+					.SubTable(_) => {
+						return .Err(FormatLineErr(
+							lineNum,
+							"cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables",
+						))
+					}
 				}
 			}
 		}
+		if parentTbl.map.Has(target) {
+			return .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables"))
+		}
+		let elemTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1, 8)
+		let elemMap = self.tables[elemTid].map
+		let arr: List[Value] = List[Value].WithCapacity(4)
+		arr.Push(.Table(elemMap))
+		self.tables[parentTid].map.Set(target, .Array(arr))
+		let cm = self.EnsureChildrenMap(parentTid)
+		cm.Set(target, .ArrayOfTables(elemTid))
+		.Ok(elemTid)
 	}
 
 	fun InsertDottedKey(
@@ -515,7 +662,7 @@ def Parser {
 		baseTid: I64,
 		scopeId: I64,
 		path: List[String],
-		val: BuildVal,
+		val: Value,
 		lineNum: I64,
 	) -> Bool ! TomlError {
 		let baseDepth = self.tables[baseTid].depth
@@ -526,47 +673,65 @@ def Parser {
 		var i = 0
 		for i < path.Len() - 1 {
 			let seg = path[i]
-			var curTbl = self.tables[curTid]
-			match curTbl.entries.Get(seg) {
-				.None => {
-					let childTid = self.NewTable(.DottedOpen(scopeId), curTbl.depth + 1)
-					curTbl = self.tables[curTid]
-					curTbl.entries.Set(seg, .Tbl(childTid))
-					self.tables.Set(curTid, curTbl)
-					curTid = childTid
-				}
-				.Some(existing) => {
-					match existing {
-						.Tbl(childTid) => {
-							var childTbl = self.tables[childTid]
-							match childTbl.state {
-								.DottedOpen(owner) => {
-									if owner != scopeId {
-										return .Err(FormatLineErr(
-											lineNum,
-											"cannot modify previously defined dotted table '" + seg + "'",
-										))
-									}
-									curTid = childTid
-								}
-								.ImplicitHeader => {
-									childTbl.state = .DottedOpen(scopeId)
-									self.tables.Set(childTid, childTbl)
-									curTid = childTid
-								}
-								.ExplicitHeader => {
-									return .Err(FormatLineErr(
-										lineNum,
-										"cannot add keys via dotted path to explicitly defined table '" + seg + "'",
-									))
-								}
-								.InlineSealed => {
-									return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
-								}
-							}
+			let curTbl = self.tables[curTid]
+			var foundChild = false
+			var childTid = -1
+			var isAot = false
+			if let .Some(cm) = curTbl.children {
+				if let .Some(ck) = cm.Get(seg) {
+					foundChild = true
+					match ck {
+						.SubTable(tid) => {
+							childTid = tid
 						}
-						_ => {
-							return .Err(FormatLineErr(lineNum, "cannot index into non-table key '" + seg + "'"))
+						.ArrayOfTables(_) => {
+							isAot = true
+						}
+					}
+				}
+			}
+			if isAot {
+				return .Err(FormatLineErr(lineNum, "cannot index into non-table key '" + seg + "'"))
+			}
+			if foundChild {
+				var childTbl = self.tables[childTid]
+				match childTbl.state {
+					.DottedOpen(owner) => {
+						if owner != scopeId {
+							return .Err(FormatLineErr(lineNum, "cannot modify previously defined dotted table '" + seg + "'"))
+						}
+						curTid = childTid
+					}
+					.ImplicitHeader => {
+						childTbl.state = .DottedOpen(scopeId)
+						self.tables.Set(childTid, childTbl)
+						curTid = childTid
+					}
+					.ExplicitHeader => {
+						return .Err(FormatLineErr(
+							lineNum,
+							"cannot add keys via dotted path to explicitly defined table '" + seg + "'",
+						))
+					}
+				}
+			} else {
+				match curTbl.map.Get(seg) {
+					.None => {
+						let newTid = self.NewTable(.DottedOpen(scopeId), curTbl.depth + 1, 4)
+						let newMap = self.tables[newTid].map
+						self.tables[curTid].map.Set(seg, .Table(newMap))
+						let cm = self.EnsureChildrenMap(curTid)
+						cm.Set(seg, .SubTable(newTid))
+						curTid = newTid
+					}
+					.Some(existing) => {
+						match existing {
+							.Table(_) => {
+								return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
+							}
+							_ => {
+								return .Err(FormatLineErr(lineNum, "cannot index into non-table key '" + seg + "'"))
+							}
 						}
 					}
 				}
@@ -575,12 +740,11 @@ def Parser {
 		}
 
 		let leafKey = path[path.Len() - 1]
-		let targetTbl = self.tables[curTid]
-		if targetTbl.entries.Has(leafKey) {
+		let targetMap = self.tables[curTid].map
+		if targetMap.Has(leafKey) {
 			return .Err(FormatLineErr(lineNum, "duplicate key '" + leafKey + "'"))
 		}
-		targetTbl.entries.Set(leafKey, val)
-		self.tables.Set(curTid, targetTbl)
+		targetMap.Set(leafKey, val)
 		.Ok(true)
 	}
 }
