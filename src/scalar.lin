@@ -1,0 +1,322 @@
+// Scalar classification and zero-allocation integer parsing.
+
+struct ScalarScanResult {
+	kind: I64 // 0=decimal_int, 1=true, 2=false, 3=+inf, 4=-inf, 5=nan, 6=hex, 7=oct, 8=bin, 9=datetime, 10=float, 11=fast_int
+	fastInt: I64
+	dtValid: Bool
+}
+
+// SAFETY: caller guarantees `sp` is non-null, pinned/valid for `[start, end)` with `0 <= start < end`.
+@NoGC
+unsafe fun ScanScalarPtr(sp: *U8, start: I64, end: I64) -> ScalarScanResult {
+	let n = end - start
+	var kind: I64 = 0
+	var fastInt: I64 = 0
+	var dtValid = false
+	// SAFETY: `sp` is valid for `[start, end)` by caller contract; every offset access checks `n` or loop bound `i < n`.
+	unsafe {
+		let b0 = *(sp + start)
+		if b0 == b't' {
+			if n == 4 && *(sp + start + 1) == b'r' && *(sp + start + 2) == b'u' && *(sp + start + 3) == b'e' {
+				kind = 1
+			}
+		} else if b0 == b'f' {
+			if n == 5 && *(sp + start + 1) == b'a' && *(sp + start + 2) == b'l' &&
+					*(sp + start + 3) == b's' && *(sp + start + 4) == b'e' {
+				kind = 2
+			}
+		} else if b0 == b'i' {
+			if n == 3 && *(sp + start + 1) == b'n' && *(sp + start + 2) == b'f' {
+				kind = 3
+			}
+		} else if b0 == b'n' {
+			if n == 3 && *(sp + start + 1) == b'a' && *(sp + start + 2) == b'n' {
+				kind = 5
+			}
+		} else if b0 == b'+' && n == 4 {
+			let b1 = *(sp + start + 1)
+			let b2 = *(sp + start + 2)
+			let b3 = *(sp + start + 3)
+			if b1 == b'i' && b2 == b'n' && b3 == b'f' {
+				kind = 3
+			} else if b1 == b'n' && b2 == b'a' && b3 == b'n' {
+				kind = 5
+			}
+		} else if b0 == b'-' && n == 4 {
+			let b1 = *(sp + start + 1)
+			let b2 = *(sp + start + 2)
+			let b3 = *(sp + start + 3)
+			if b1 == b'i' && b2 == b'n' && b3 == b'f' {
+				kind = 4
+			} else if b1 == b'n' && b2 == b'a' && b3 == b'n' {
+				kind = 5
+			}
+		}
+
+		if kind == 0 {
+			if b0 == b'0' && n >= 2 {
+				let b1 = *(sp + start + 1)
+				if b1 == b'x' {
+					kind = 6
+				} else if b1 == b'o' {
+					kind = 7
+				} else if b1 == b'b' {
+					kind = 8
+				}
+			}
+		}
+
+		if kind == 0 {
+			// Fast unsigned decimal integer check (1..18 pure ASCII digits, no leading zero when n > 1).
+			if b0 >= b'0' && b0 <= b'9' && n <= 18 && !(b0 == b'0' && n > 1) {
+				var acc: I64 = (b0 - b'0') as I64
+				var allDigits = true
+				var i = 1
+				for i < n {
+					let b = *(sp + start + i)
+					if b >= b'0' && b <= b'9' {
+						acc = acc * 10 + (b - b'0') as I64
+						i += 1
+					} else {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					fastInt = acc
+					kind = 11
+				}
+			}
+		}
+
+		if kind == 0 {
+			var flags: I64 = 0
+			var i = 0
+			for i < n {
+				let b = *(sp + start + i)
+				if b == b':' {
+					flags = flags | 1
+				} else if b == b'-' {
+					if i > 0 {
+						let prev = *(sp + start + i - 1)
+						if prev != b'e' && prev != b'E' {
+							flags = flags | 2
+						}
+					}
+				} else if b == b'.' {
+					flags = flags | 4
+				} else if b == b'e' || b == b'E' {
+					flags = flags | 8
+				}
+				i += 1
+			}
+			let isDatetimeCand = (flags & 1) != 0 || (n >= 5 && IsAsciiDigit(b0) && (flags & 2) != 0)
+			if isDatetimeCand {
+				kind = 9
+				dtValid = IsValidDatetimePtr(sp, start, end)
+			} else if (flags & 12) != 0 {
+				kind = 10
+			}
+		}
+	}
+	ScalarScanResult{ kind: kind; fastInt: fastInt; dtValid: dtValid }
+}
+
+fun ParseRadixIntSlice(s: String, start: I64, end: I64, base: I64, lineNum: I64) -> Value ! TomlError {
+	let n = end - start
+	if n <= 0 {
+		return .Err(FormatLineErr(lineNum, "missing digits after integer base prefix"))
+	}
+	var acc: I64 = 0
+	var errCode: I64 = 0 // 1=edge underscore, 2=double underscore, 3=bad digit, 4=overflow
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `start < end <= s.Len()` so `[start, end)` is strictly in bounds.
+		unsafe {
+			let sp = s.AsPtr()
+			if *(sp + start) == b'_' || *(sp + end - 1) == b'_' {
+				errCode = 1
+			} else {
+				let maxI64: I64 = 9223372036854775807
+				var prevUnderscore = false
+				var i = start
+				for i < end {
+					let b = *(sp + i)
+					if b == b'_' {
+						if prevUnderscore {
+							errCode = 2
+							break
+						}
+						prevUnderscore = true
+						i += 1
+						continue
+					}
+					prevUnderscore = false
+					var d: I64 = -1
+					if base == 16 {
+						d = HexVal(b)
+					} else if base == 8 {
+						if b >= b'0' && b <= b'7' {
+							d = (b - b'0') as I64
+						}
+					} else if base == 2 {
+						if b == b'0' || b == b'1' {
+							d = (b - b'0') as I64
+						}
+					}
+					if d < 0 {
+						errCode = 3
+						break
+					}
+					if acc > (maxI64 - d) / base {
+						errCode = 4
+						break
+					}
+					acc = acc * base + d
+					i += 1
+				}
+			}
+		}
+	}
+	if errCode == 1 {
+		return .Err(FormatLineErr(lineNum, "invalid leading or trailing underscore in integer"))
+	}
+	if errCode == 2 {
+		return .Err(FormatLineErr(lineNum, "consecutive underscores in integer"))
+	}
+	if errCode == 3 {
+		return .Err(FormatLineErr(lineNum, "invalid digit for base-" + base.ToString() + " integer"))
+	}
+	if errCode == 4 {
+		return .Err(FormatLineErr(lineNum, "integer literal overflows I64"))
+	}
+	.Ok(.Int(acc))
+}
+
+fun ParseDecimalIntSlice(s: String, start: I64, end: I64, lineNum: I64) -> Value ! TomlError {
+	var acc: U64 = 0u64
+	var neg = false
+	var errCode: I64 = 0 // 1=invalid, 2=overflow
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `0 <= start < end <= s.Len()` so all `[start, end)` accesses are in bounds.
+		unsafe {
+			let sp = s.AsPtr()
+			var p = start
+			let b0 = *(sp + p)
+			if b0 == b'+' {
+				p += 1
+			} else if b0 == b'-' {
+				neg = true
+				p += 1
+			}
+			if p >= end {
+				errCode = 1
+			} else {
+				let first = *(sp + p)
+				let last = *(sp + end - 1)
+				if !IsAsciiDigit(first) || !IsAsciiDigit(last) || (first == b'0' && end - p > 1) {
+					errCode = 1
+				} else {
+					let limit: U64 = if neg {
+						0x8000000000000000u64
+					} else {
+						0x7FFFFFFFFFFFFFFFu64
+					}
+					var prevUnderscore = false
+					var i = p
+					for i < end {
+						let b = *(sp + i)
+						if b == b'_' {
+							if prevUnderscore {
+								errCode = 1
+								break
+							}
+							prevUnderscore = true
+						} else if b >= b'0' && b <= b'9' {
+							prevUnderscore = false
+							let d = (b - b'0') as U64
+							if acc > (limit - d) / 10u64 {
+								errCode = 2
+								break
+							}
+							acc = acc * 10u64 + d
+						} else {
+							errCode = 1
+							break
+						}
+						i += 1
+					}
+				}
+			}
+		}
+	}
+	if errCode == 1 {
+		return .Err(FormatLineErr(lineNum, "invalid integer literal '" + s[start..end] + "'"))
+	}
+	if errCode == 2 {
+		return .Err(FormatLineErr(lineNum, "integer literal overflows I64: '" + s[start..end] + "'"))
+	}
+	if !neg {
+		return .Ok(.Int(acc as I64))
+	}
+	if acc == 0u64 {
+		return .Ok(.Int(0))
+	}
+	if acc == 0x8000000000000000u64 {
+		return .Ok(.Int(0x8000000000000000u64 as I64))
+	}
+	.Ok(.Int(0 - acc as I64))
+}
+
+// Single-pass zero-slice scalar classifier and parser operating directly on `s[start..end]`.
+fun ClassifyAndParseScalarAt(s: String, start: I64, end: I64, lineNum: I64) -> Value ! TomlError {
+	let n = end - start
+	if n <= 0 {
+		return .Err(FormatLineErr(lineNum, "expected value"))
+	}
+	var scan = ScalarScanResult{ kind: 0; fastInt: 0; dtValid: false }
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `0 <= start < end <= s.Len()` (`n > 0`).
+		unsafe {
+			scan = ScanScalarPtr(s.AsPtr(), start, end)
+		}
+	}
+	let kind = scan.kind
+	if kind == 11 {
+		return .Ok(.Int(scan.fastInt))
+	}
+	if kind == 1 {
+		return .Ok(.Bool(true))
+	}
+	if kind == 2 {
+		return .Ok(.Bool(false))
+	}
+	if kind == 3 {
+		return .Ok(.Float(1.0 / 0.0))
+	}
+	if kind == 4 {
+		return .Ok(.Float(-1.0 / 0.0))
+	}
+	if kind == 5 {
+		return .Ok(.Float(0.0 / 0.0))
+	}
+	if kind == 6 {
+		return ParseRadixIntSlice(s, start + 2, end, 16, lineNum)
+	}
+	if kind == 7 {
+		return ParseRadixIntSlice(s, start + 2, end, 8, lineNum)
+	}
+	if kind == 8 {
+		return ParseRadixIntSlice(s, start + 2, end, 2, lineNum)
+	}
+	if kind == 9 {
+		let tok = s[start..end]
+		if scan.dtValid {
+			return .Ok(.Datetime(tok))
+		}
+		return .Err(FormatLineErr(lineNum, "invalid datetime literal '" + tok + "'"))
+	}
+	if kind == 10 {
+		return ParseTomlFloatSlice(s, start, end, lineNum)
+	}
+	ParseDecimalIntSlice(s, start, end, lineNum)
+}

@@ -64,3 +64,18 @@ def TomlError: ToString {
 		self.kind.ToString() + ": " + self.message
 	}
 }
+
+@Cold
+fun FormatLineErr(lineNum: I64, msg: String) -> TomlError {
+	TomlError.New(.Parse, "line " + lineNum.ToString() + ": " + msg)
+}
+
+@Cold
+fun ErrLimitExceeded() -> TomlError {
+	TomlError.New(.LimitExceeded, "nesting depth exceeds limit")
+}
+
+@Cold
+fun ErrInvalidInput(msg: String) -> TomlError {
+	TomlError.New(.InvalidInput, msg)
+}

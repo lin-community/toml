@@ -1,0 +1,306 @@
+// TOML v1.0 table hierarchy builders (table headers, arrays of tables, and dotted-key insertion).
+
+import std.strings
+
+def Parser {
+	fun TraverseHeaderPrefix(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
+		let baseDepth = self.tables[0].depth
+		if baseDepth + path.Len() > MAX_NESTING_DEPTH {
+			return .Err(ErrLimitExceeded())
+		}
+		var curTid = 0
+		var i = 0
+		for i < path.Len() - 1 {
+			let seg = path[i]
+			let curTbl = self.tables[curTid]
+			var foundChild = false
+			var nextTid = -1
+			if let .Some(cm) = curTbl.children {
+				if let .Some(ck) = cm.Get(seg) {
+					foundChild = true
+					match ck {
+						.SubTable(childTid) => {
+							nextTid = childTid
+						}
+						.ArrayOfTables(lastElemTid, _) => {
+							nextTid = lastElemTid
+						}
+					}
+				}
+			}
+			if foundChild {
+				curTid = nextTid
+			} else {
+				match curTbl.map.Get(seg) {
+					.None => {
+						let childTid = self.NewTable(.ImplicitHeader, curTbl.depth + 1, 4)
+						let childMap = self.tables[childTid].map
+						self.tables[curTid].map.Set(seg, .Table(childMap))
+						let cm = self.EnsureChildrenMap(curTid)
+						cm.Set(seg, .SubTable(childTid))
+						curTid = childTid
+					}
+					.Some(existing) => {
+						match existing {
+							.Table(_) => {
+								return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
+							}
+							_ => {
+								return .Err(FormatLineErr(lineNum, "cannot define subtable under non-table key '" + seg + "'"))
+							}
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		.Ok(curTid)
+	}
+
+	fun OpenSingleTableHeader(var self, target: String, lineNum: I64) -> I64 ! TomlError {
+		let parentTbl = self.tables[0]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.SubTable(childTid) => {
+						var childTbl = self.tables[childTid]
+						match childTbl.state {
+							.ImplicitHeader => {
+								childTbl.state = .ExplicitHeader
+								self.tables.Set(childTid, childTbl)
+								return .Ok(childTid)
+							}
+							_ => {
+								return .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + target + "'"))
+							}
+						}
+					}
+					.ArrayOfTables(_, _) => {
+						return .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as a table"))
+					}
+				}
+			}
+		}
+		match parentTbl.map.Get(target) {
+			.None => {
+				let newTid = self.NewTable(.ExplicitHeader, 1, 8)
+				let newMap = self.tables[newTid].map
+				self.tables[0].map.Set(target, .Table(newMap))
+				let cm = self.EnsureChildrenMap(0)
+				cm.Set(target, .SubTable(newTid))
+				.Ok(newTid)
+			}
+			.Some(existing) => {
+				match existing {
+					.Table(_) => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + target + "'"))
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as a table"))
+				}
+			}
+		}
+	}
+
+	fun OpenSingleArrayOfTablesHeader(var self, target: String, lineNum: I64) -> I64 ! TomlError {
+		let parentTbl = self.tables[0]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.ArrayOfTables(_, arr) => {
+						let elemTid = self.NewTable(.ExplicitHeader, 1, 4)
+						let elemMap = self.tables[elemTid].map
+						arr.Push(.Table(elemMap))
+						cm.Set(target, .ArrayOfTables(elemTid, arr))
+						return .Ok(elemTid)
+					}
+					.SubTable(_) => {
+						return .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as an array of tables"))
+					}
+				}
+			}
+		}
+		if parentTbl.map.Has(target) {
+			return .Err(FormatLineErr(lineNum, "cannot redefine '" + target + "' as an array of tables"))
+		}
+		let elemTid = self.NewTable(.ExplicitHeader, 1, 4)
+		let elemMap = self.tables[elemTid].map
+		let arr: List[Value] = List[Value].WithCapacity(4)
+		arr.Push(.Table(elemMap))
+		self.tables[0].map.Set(target, .Array(arr))
+		let cm = self.EnsureChildrenMap(0)
+		cm.Set(target, .ArrayOfTables(elemTid, arr))
+		.Ok(elemTid)
+	}
+
+	fun OpenTableHeader(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
+		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
+		let target = path[path.Len() - 1]
+		let parentTbl = self.tables[parentTid]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.SubTable(childTid) => {
+						var childTbl = self.tables[childTid]
+						match childTbl.state {
+							.ImplicitHeader => {
+								childTbl.state = .ExplicitHeader
+								self.tables.Set(childTid, childTbl)
+								return .Ok(childTid)
+							}
+							_ => {
+								return .Err(FormatLineErr(
+									lineNum,
+									"duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'",
+								))
+							}
+						}
+					}
+					.ArrayOfTables(_, _) => {
+						return .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as a table"))
+					}
+				}
+			}
+		}
+		match parentTbl.map.Get(target) {
+			.None => {
+				let newTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1, 8)
+				let newMap = self.tables[newTid].map
+				self.tables[parentTid].map.Set(target, .Table(newMap))
+				let cm = self.EnsureChildrenMap(parentTid)
+				cm.Set(target, .SubTable(newTid))
+				.Ok(newTid)
+			}
+			.Some(existing) => {
+				match existing {
+					.Table(_) => .Err(FormatLineErr(lineNum, "duplicate or redefined table '" + String.Join(path.AsSlice(), ".") + "'"))
+					_ => .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as a table"))
+				}
+			}
+		}
+	}
+
+	fun OpenArrayOfTablesHeader(var self, path: List[String], lineNum: I64) -> I64 ! TomlError {
+		let parentTid = try self.TraverseHeaderPrefix(path, lineNum)
+		let target = path[path.Len() - 1]
+		let parentTbl = self.tables[parentTid]
+		if let .Some(cm) = parentTbl.children {
+			if let .Some(ck) = cm.Get(target) {
+				match ck {
+					.ArrayOfTables(_, arr) => {
+						let elemTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1, 4)
+						let elemMap = self.tables[elemTid].map
+						arr.Push(.Table(elemMap))
+						cm.Set(target, .ArrayOfTables(elemTid, arr))
+						return .Ok(elemTid)
+					}
+					.SubTable(_) => {
+						return .Err(FormatLineErr(
+							lineNum,
+							"cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables",
+						))
+					}
+				}
+			}
+		}
+		if parentTbl.map.Has(target) {
+			return .Err(FormatLineErr(lineNum, "cannot redefine '" + String.Join(path.AsSlice(), ".") + "' as an array of tables"))
+		}
+		let elemTid = self.NewTable(.ExplicitHeader, parentTbl.depth + 1, 4)
+		let elemMap = self.tables[elemTid].map
+		let arr: List[Value] = List[Value].WithCapacity(4)
+		arr.Push(.Table(elemMap))
+		self.tables[parentTid].map.Set(target, .Array(arr))
+		let cm = self.EnsureChildrenMap(parentTid)
+		cm.Set(target, .ArrayOfTables(elemTid, arr))
+		.Ok(elemTid)
+	}
+
+	fun InsertDottedKey(
+		var self,
+		baseTid: I64,
+		scopeId: I64,
+		path: List[String],
+		val: Value,
+		lineNum: I64,
+	) -> Bool ! TomlError {
+		let baseDepth = self.tables[baseTid].depth
+		if baseDepth + path.Len() > MAX_NESTING_DEPTH {
+			return .Err(ErrLimitExceeded())
+		}
+		var curTid = baseTid
+		var i = 0
+		for i < path.Len() - 1 {
+			let seg = path[i]
+			let curTbl = self.tables[curTid]
+			var foundChild = false
+			var childTid = -1
+			var isAot = false
+			if let .Some(cm) = curTbl.children {
+				if let .Some(ck) = cm.Get(seg) {
+					foundChild = true
+					match ck {
+						.SubTable(tid) => {
+							childTid = tid
+						}
+						.ArrayOfTables(_, _) => {
+							isAot = true
+						}
+					}
+				}
+			}
+			if isAot {
+				return .Err(FormatLineErr(lineNum, "cannot index into non-table key '" + seg + "'"))
+			}
+			if foundChild {
+				var childTbl = self.tables[childTid]
+				match childTbl.state {
+					.DottedOpen(owner) => {
+						if owner != scopeId {
+							return .Err(FormatLineErr(lineNum, "cannot modify previously defined dotted table '" + seg + "'"))
+						}
+						curTid = childTid
+					}
+					.ImplicitHeader => {
+						childTbl.state = .DottedOpen(scopeId)
+						self.tables.Set(childTid, childTbl)
+						curTid = childTid
+					}
+					.ExplicitHeader => {
+						return .Err(FormatLineErr(
+							lineNum,
+							"cannot add keys via dotted path to explicitly defined table '" + seg + "'",
+						))
+					}
+				}
+			} else {
+				match curTbl.map.Get(seg) {
+					.None => {
+						let newTid = self.NewTable(.DottedOpen(scopeId), curTbl.depth + 1, 4)
+						let newMap = self.tables[newTid].map
+						self.tables[curTid].map.Set(seg, .Table(newMap))
+						let cm = self.EnsureChildrenMap(curTid)
+						cm.Set(seg, .SubTable(newTid))
+						curTid = newTid
+					}
+					.Some(existing) => {
+						match existing {
+							.Table(_) => {
+								return .Err(FormatLineErr(lineNum, "cannot extend sealed inline table '" + seg + "'"))
+							}
+							_ => {
+								return .Err(FormatLineErr(lineNum, "cannot index into non-table key '" + seg + "'"))
+							}
+						}
+					}
+				}
+			}
+			i += 1
+		}
+
+		let leafKey = path[path.Len() - 1]
+		let targetMap = self.tables[curTid].map
+		if targetMap.Has(leafKey) {
+			return .Err(FormatLineErr(lineNum, "duplicate key '" + leafKey + "'"))
+		}
+		targetMap.Set(leafKey, val)
+		.Ok(true)
+	}
+}

@@ -1,0 +1,230 @@
+// Byte-buffer append helpers for zero-copy and SIMD-accelerated TOML serialization/parsing.
+
+import core.mem
+
+@Inline
+fun AppendRawByte(dst: List[U8], b: U8) {
+	dst.Push(b)
+}
+
+@Inline
+fun Append2Bytes(dst: List[U8], a: U8, b: U8) {
+	dst.Push(a)
+	dst.Push(b)
+}
+
+@Inline
+fun Append3Bytes(dst: List[U8], a: U8, b: U8, c: U8) {
+	dst.Push(a)
+	dst.Push(b)
+	dst.Push(c)
+}
+
+fun AppendRawStr(dst: List[U8], s: String) {
+	let n = s.Len()
+	if n == 0 {
+		return
+	}
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, s) {
+		// SAFETY: `dst.Reserve(n)` guarantees capacity >= `base + n`; both buffers are pinned by `fixed` and non-overlapping.
+		unsafe {
+			CopyBytesPtr(dst.AsPtr() + base, s.AsPtr(), n)
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+fun AppendRawSubstr(dst: List[U8], s: String, start: I64, end: I64) {
+	let n = end - start
+	if n <= 0 {
+		return
+	}
+	let base = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, s) {
+		// SAFETY: `dst.Reserve(n)` guarantees capacity >= `base + n`; `[start, end)` is within `s`; both buffers are pinned and non-overlapping.
+		unsafe {
+			CopyBytesPtr(dst.AsPtr() + base, s.AsPtr() + start, n)
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+fun AppendCharUtf8(dst: List[U8], ch: Char) {
+	let cp = ch.Code() as U32
+	if cp < 0x80u32 {
+		dst.Push(cp as U8)
+	} else if cp < 0x800u32 {
+		dst.Push((0xC0u32 | (cp >> 6u32)) as U8)
+		dst.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+	} else if cp < 0x10000u32 {
+		dst.Push((0xE0u32 | (cp >> 12u32)) as U8)
+		dst.Push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as U8)
+		dst.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+	} else {
+		dst.Push((0xF0u32 | (cp >> 18u32)) as U8)
+		dst.Push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)) as U8)
+		dst.Push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as U8)
+		dst.Push((0x80u32 | (cp & 0x3Fu32)) as U8)
+	}
+}
+
+// SAFETY: caller guarantees `dp` is non-null, pinned/valid for writes of at least 20 bytes, and `v > 0`.
+@NoGC
+unsafe fun WriteU64DigitsPtr(dp: *U8, v: U64) -> I64 {
+	var buf: Array[U8, 24] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
+	var cur = v
+	var idx = 24
+	for cur > 0u64 {
+		idx -= 1
+		buf[idx] = (b'0' as U64 + cur % 10u64) as U8
+		cur = cur / 10u64
+	}
+	let n = 24 - idx
+	// SAFETY: `v <= U64_MAX` has at most 20 decimal digits so `n <= 20` and `idx in [4, 24)`; `dp` has >= 20 bytes capacity.
+	unsafe {
+		var i = 0
+		for i < n {
+			*(dp + i) = buf[idx + i]
+			i += 1
+		}
+	}
+	n
+}
+
+fun AppendU64ToList(dst: List[U8], v: U64) {
+	if v == 0u64 {
+		dst.Push(b'0')
+		return
+	}
+	let base = dst.Len()
+	dst.Reserve(20)
+	fixed (dst) {
+		// SAFETY: `dst.Reserve(20)` guarantees capacity >= `base + 20`; `dst` is pinned by `fixed`; `WriteU64DigitsPtr` writes `n <= 20` bytes.
+		unsafe {
+			let n = WriteU64DigitsPtr(dst.AsPtr() + base, v)
+			dst.SetLen(base + n)
+		}
+	}
+}
+
+fun AppendI64ToList(dst: List[U8], v: I64) {
+	if v == 0 {
+		dst.Push(b'0')
+		return
+	}
+	var mag: U64 = 0u64
+	if v < 0 {
+		dst.Push(b'-')
+		if v == 0x8000000000000000u64 as I64 {
+			mag = 0x8000000000000000u64
+		} else {
+			mag = (0 - v) as U64
+		}
+	} else {
+		mag = v as U64
+	}
+	AppendU64ToList(dst, mag)
+}
+
+fun AppendBasicStringToList(dst: List[U8], s: String) -> Bool ! TomlError {
+	let n = s.Len()
+	let base = dst.Len()
+	dst.Reserve(n + 2)
+	var stop: I64 = -1
+	fixed (dst, s) {
+		// SAFETY: `dst.Reserve(n + 2)` guarantees capacity >= `base + n + 2`; both buffers are pinned and non-overlapping.
+		unsafe {
+			stop = CopyQuotedSafeAsciiPtr(dst.AsPtr() + base, s.AsPtr(), n)
+			if stop < 0 {
+				dst.SetLen(base + n + 2)
+			}
+		}
+	}
+	if stop < 0 {
+		return .Ok(true)
+	}
+	// If stopped at non-ASCII byte, validate UTF-8 from `stop` onward and find first escape byte.
+	var firstSpecial = stop
+	if s.ByteAt(stop) >= 0x80 as U8 {
+		if !s[stop..n].IsValidUtf8() {
+			return .Err(ErrInvalidInput("string contains invalid UTF-8"))
+		}
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `stop` is in `[0, n)`.
+			unsafe {
+				firstSpecial = ScanFormatBasicStrPtr(s.AsPtr(), stop, n)
+			}
+		}
+		if firstSpecial == n {
+			let base = dst.Len()
+			dst.Reserve(n + 2)
+			fixed (dst, s) {
+				// SAFETY: `dst.Reserve(n + 2)` guarantees capacity >= `base + n + 2`; both buffers are pinned and non-overlapping.
+				unsafe {
+					let dp = dst.AsPtr() + base
+					*dp = b'"'
+					mem.Copy(dp + 1, s.AsPtr(), n)
+					*(dp + 1 + n) = b'"'
+					dst.SetLen(base + n + 2)
+				}
+			}
+			return .Ok(true)
+		}
+	} else {
+		// Stopped at an escape byte before any non-ASCII; validate remaining bytes for UTF-8.
+		if !IsValidUtf8Fast(s[stop + 1..n]) {
+			return .Err(ErrInvalidInput("string contains invalid UTF-8"))
+		}
+	}
+	dst.Reserve(n + 8)
+	dst.Push(b'"')
+	var segStart = 0
+	var pos = firstSpecial
+	for pos < n {
+		if pos > segStart {
+			AppendRawSubstr(dst, s, segStart, pos)
+		}
+		let b = s.ByteAt(pos)
+		if b == 0x08 as U8 {
+			Append2Bytes(dst, b'\\', b'b')
+		} else if b == b'\t' {
+			Append2Bytes(dst, b'\\', b't')
+		} else if b == b'\n' {
+			Append2Bytes(dst, b'\\', b'n')
+		} else if b == 0x0C as U8 {
+			Append2Bytes(dst, b'\\', b'f')
+		} else if b == b'\r' {
+			Append2Bytes(dst, b'\\', b'r')
+		} else if b == b'"' {
+			Append2Bytes(dst, b'\\', b'"')
+		} else if b == b'\\' {
+			Append2Bytes(dst, b'\\', b'\\')
+		} else {
+			let v = b as I64
+			AppendRawStr(dst, "\\u00")
+			dst.Push(HEX_UPPER_DIGITS[(v >> 4) & 15])
+			dst.Push(HEX_UPPER_DIGITS[v & 15])
+		}
+		segStart = pos + 1
+		if segStart >= n {
+			break
+		}
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n)`.
+			unsafe {
+				pos = ScanFormatBasicStrPtr(s.AsPtr(), segStart, n)
+			}
+		}
+	}
+	if n > segStart {
+		AppendRawSubstr(dst, s, segStart, n)
+	}
+	dst.Push(b'"')
+	.Ok(true)
+}

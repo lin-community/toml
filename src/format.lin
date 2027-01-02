@@ -1,10 +1,528 @@
-import std.strings
+// Deterministic TOML v1.0 serializer with reusable scratch entry buffer.
+
+struct FormatEntry {
+	key: String
+	val: Value
+	kind: U8 // 0=scalar, 1=table, 2=array_of_tables
+}
+
+@NoGC
+fun IsValidBareKey(k: String) -> Bool {
+	let n = k.Len()
+	if n == 0 {
+		return false
+	}
+	var valid = true
+	fixed (k) {
+		// SAFETY: `k` is pinned by `fixed`; `k.AsPtr()` is valid for `[0, n)` with `n > 0` and LUT index is `[0, 255]`.
+		unsafe {
+			let kp = k.AsPtr()
+			var i = 0
+			for i < n {
+				if BARE_KEY_LUT[*(kp + i) as I64] == 0u8 {
+					valid = false
+					break
+				}
+				i += 1
+			}
+		}
+	}
+	valid
+}
+
+fun FormatBasicString(s: String) -> String ! TomlError {
+	let dst = List[U8].WithCapacity(s.Len() + 4)
+	_ = try AppendBasicStringToList(dst, s)
+	.Ok(String.FromBytes(dst.AsSlice()))
+}
+
+fun AppendKeyToList(dst: List[U8], k: String) -> Bool ! TomlError {
+	let n = k.Len()
+	if n == 0 {
+		Append2Bytes(dst, b'"', b'"')
+		return .Ok(true)
+	}
+	let base = dst.Len()
+	dst.Reserve(n)
+	var allBare = false
+	fixed (dst, k) {
+		// SAFETY: `dst.Reserve(n)` guarantees capacity >= `base + n`; both buffers are pinned by `fixed` and non-overlapping.
+		unsafe {
+			allBare = CopyBareKeyPtr(dst.AsPtr() + base, k.AsPtr(), n)
+			if allBare {
+				dst.SetLen(base + n)
+			}
+		}
+	}
+	if allBare {
+		return .Ok(true)
+	}
+	AppendBasicStringToList(dst, k)
+}
+
+fun AppendKeyEqToList(dst: List[U8], k: String) -> Bool ! TomlError {
+	let n = k.Len()
+	if n == 0 {
+		AppendRawStr(dst, "\"\" = ")
+		return .Ok(true)
+	}
+	let base = dst.Len()
+	dst.Reserve(n + 3)
+	var allBare = false
+	fixed (dst, k) {
+		// SAFETY: `dst.Reserve(n + 3)` guarantees capacity >= `base + n + 3`; both buffers are pinned by `fixed` and non-overlapping.
+		unsafe {
+			allBare = CopyBareKeyEqPtr(dst.AsPtr() + base, k.AsPtr(), n)
+			if allBare {
+				dst.SetLen(base + n + 3)
+			}
+		}
+	}
+	if allBare {
+		return .Ok(true)
+	}
+	_ = try AppendBasicStringToList(dst, k)
+	Append3Bytes(dst, b' ', b'=', b' ')
+	.Ok(true)
+}
+
+/// Formats a single TOML key (bare if `[A-Za-z0-9_-]+`, basic-quoted otherwise).
+pub fun FormatKey(k: String) -> String ! TomlError {
+	if IsValidBareKey(k) {
+		return .Ok(k)
+	}
+	FormatBasicString(k)
+}
+
+fun AppendKeyPathToList(dst: List[U8], path: List[String]) -> Bool ! TomlError {
+	var i = 0
+	for i < path.Len() {
+		if i > 0 {
+			dst.Push(b'.')
+		}
+		_ = try AppendKeyToList(dst, path[i])
+		i += 1
+	}
+	.Ok(true)
+}
+
+fun IsArrayOfTablesValue(v: Value) -> Bool {
+	match v {
+		.Array(items) => {
+			if items.Len() == 0 {
+				return false
+			}
+			for item in items {
+				match item {
+					.Table(_) => {}
+					_ => return false
+				}
+			}
+			true
+		}
+		_ => false
+	}
+}
+
+// Sorts `entries[start..end]` in lexicographical key order with zero allocations.
+fun SortEntryRange(entries: List[FormatEntry], start: I64, end: I64) {
+	let count = end - start
+	if count <= 1 {
+		return
+	}
+	if count <= 24 {
+		var i = start + 1
+		for i < end {
+			let e = entries[i]
+			var j = i - 1
+			for j >= start && entries[j].key > e.key {
+				entries[j + 1] = entries[j]
+				j -= 1
+			}
+			entries[j + 1] = e
+			i += 1
+		}
+		return
+	}
+	// In-place O(n log n) heapsort for larger tables.
+	var i = count / 2 - 1
+	for i >= 0 {
+		SiftDownEntry(entries, start, count, i)
+		i -= 1
+	}
+	var endIdx = count - 1
+	for endIdx > 0 {
+		let tmp = entries[start]
+		entries[start] = entries[start + endIdx]
+		entries[start + endIdx] = tmp
+		SiftDownEntry(entries, start, endIdx, 0)
+		endIdx -= 1
+	}
+}
+
+fun SiftDownEntry(entries: List[FormatEntry], base: I64, count: I64, rootStart: I64) {
+	var root = rootStart
+	for true {
+		let left = root * 2 + 1
+		if left >= count {
+			break
+		}
+		var largest = root
+		if entries[base + left].key > entries[base + largest].key {
+			largest = left
+		}
+		let right = left + 1
+		if right < count && entries[base + right].key > entries[base + largest].key {
+			largest = right
+		}
+		if largest == root {
+			break
+		}
+		let tmp = entries[base + root]
+		entries[base + root] = entries[base + largest]
+		entries[base + largest] = tmp
+		root = largest
+	}
+}
+
+@Inline
+fun PopEntriesTo(entries: List[FormatEntry], targetLen: I64) {
+	for entries.Len() > targetLen {
+		_ = entries.Pop()
+	}
+}
+
+fun AppendInlineValueToList(dst: List[U8], v: Value, scratch: List[FormatEntry]) -> Bool ! TomlError {
+	match v {
+		.Str(s) => AppendBasicStringToList(dst, s)
+		.Int(n) => {
+			AppendI64ToList(dst, n)
+			.Ok(true)
+		}
+		.Float(f) => {
+			AppendFloatLiteralToList(dst, f)
+			.Ok(true)
+		}
+		.Bool(b) => {
+			if b {
+				AppendRawStr(dst, "true")
+			} else {
+				AppendRawStr(dst, "false")
+			}
+			.Ok(true)
+		}
+		.Datetime(dt) => {
+			if !IsValidDatetime(dt) {
+				return .Err(ErrInvalidInput("invalid datetime value '" + dt + "'"))
+			}
+			AppendRawStr(dst, dt)
+			.Ok(true)
+		}
+		.Array(items) => {
+			if items.Len() == 0 {
+				Append2Bytes(dst, b'[', b']')
+				return .Ok(true)
+			}
+			dst.Push(b'[')
+			var i = 0
+			for i < items.Len() {
+				if i > 0 {
+					Append2Bytes(dst, b',', b' ')
+				}
+				_ = try AppendInlineValueToList(dst, items[i], scratch)
+				i += 1
+			}
+			dst.Push(b']')
+			.Ok(true)
+		}
+		.Table(m) => {
+			if m.IsEmpty() {
+				Append2Bytes(dst, b'{', b'}')
+				return .Ok(true)
+			}
+			let start = scratch.Len()
+			for k, cv in m {
+				scratch.Push(FormatEntry{ key: k; val: cv; kind: 0u8 })
+			}
+			let end = scratch.Len()
+			SortEntryRange(scratch, start, end)
+			Append2Bytes(dst, b'{', b' ')
+			var i = start
+			for i < end {
+				if i > start {
+					Append2Bytes(dst, b',', b' ')
+				}
+				let entry = scratch[i]
+				if let .Err(e) = AppendKeyEqToList(dst, entry.key) {
+					PopEntriesTo(scratch, start)
+					return .Err(e)
+				}
+				if let .Err(e) = AppendInlineValueToList(dst, entry.val, scratch) {
+					PopEntriesTo(scratch, start)
+					return .Err(e)
+				}
+				i += 1
+			}
+			PopEntriesTo(scratch, start)
+			Append2Bytes(dst, b' ', b'}')
+			.Ok(true)
+		}
+	}
+}
+
+fun EmitSectionHeaderToList(dst: List[U8], startLen: I64, prefix: List[String], isArrayElem: Bool) -> Bool ! TomlError {
+	if dst.Len() > startLen {
+		dst.Push(b'\n')
+	}
+	if isArrayElem {
+		Append2Bytes(dst, b'[', b'[')
+		_ = try AppendKeyPathToList(dst, prefix)
+		Append3Bytes(dst, b']', b']', b'\n')
+	} else {
+		dst.Push(b'[')
+		_ = try AppendKeyPathToList(dst, prefix)
+		Append2Bytes(dst, b']', b'\n')
+	}
+	.Ok(true)
+}
+
+fun EmitTableSectionsToList(
+	dst: List[U8],
+	startLen: I64,
+	tbl: Map[String, Value],
+	prefix: List[String],
+	headerMode: U8,
+	isArrayElem: Bool,
+	scratch: List[FormatEntry],
+) -> Bool ! TomlError {
+	// 0=lazy (emit on first scalar or if empty), 1=force, 2=already emitted by caller
+	let hasPrefix = prefix.Len() > 0
+	if tbl.IsEmpty() {
+		if hasPrefix && headerMode != 2u8 {
+			_ = try EmitSectionHeaderToList(dst, startLen, prefix, isArrayElem)
+		}
+		return .Ok(true)
+	}
+	var headerEmitted = headerMode == 2u8
+	if hasPrefix && headerMode == 1u8 {
+		_ = try EmitSectionHeaderToList(dst, startLen, prefix, isArrayElem)
+		headerEmitted = true
+	}
+
+	let start = scratch.Len()
+	var hasSubtable = false
+	var hasAot = false
+	for k, v in tbl {
+		var kind: U8 = 0u8
+		match v {
+			.Table(_) => {
+				kind = 1u8
+				hasSubtable = true
+			}
+			_ => {
+				if IsArrayOfTablesValue(v) {
+					kind = 2u8
+					hasAot = true
+				}
+			}
+		}
+		scratch.Push(FormatEntry{ key: k; val: v; kind: kind })
+	}
+	let end = scratch.Len()
+	SortEntryRange(scratch, start, end)
+
+	// Pass 1: emit scalar keys directly.
+	var i = start
+	for i < end {
+		let entry = scratch[i]
+		if entry.kind == 0u8 {
+			if hasPrefix && !headerEmitted {
+				if let .Err(e) = EmitSectionHeaderToList(dst, startLen, prefix, isArrayElem) {
+					PopEntriesTo(scratch, start)
+					return .Err(e)
+				}
+				headerEmitted = true
+			}
+			if let .Err(e) = AppendKeyEqToList(dst, entry.key) {
+				PopEntriesTo(scratch, start)
+				return .Err(e)
+			}
+			if let .Err(e) = AppendInlineValueToList(dst, entry.val, scratch) {
+				PopEntriesTo(scratch, start)
+				return .Err(e)
+			}
+			dst.Push(b'\n')
+		}
+		i += 1
+	}
+
+	// Pass 2: emit nested [subtables] in sorted key order.
+	if hasSubtable {
+		i = start
+		for i < end {
+			let entry = scratch[i]
+			if entry.kind == 1u8 {
+				if let .Table(subTbl) = entry.val {
+					prefix.Push(entry.key)
+					let ok = EmitTableSectionsToList(dst, startLen, subTbl, prefix, 0u8, false, scratch)
+					_ = prefix.Pop()
+					if let .Err(e) = ok {
+						PopEntriesTo(scratch, start)
+						return .Err(e)
+					}
+				}
+			}
+			i += 1
+		}
+	}
+
+	// Pass 3: emit [[array_of_tables]] in sorted key order.
+	if hasAot {
+		i = start
+		for i < end {
+			let entry = scratch[i]
+			if entry.kind == 2u8 {
+				if let .Array(items) = entry.val {
+					prefix.Push(entry.key)
+					// Pre-cache short `[[prefix]]\n` header bytes on stack to avoid re-formatting per element.
+					var hdrBuf: Array[U8, 64] = [
+						0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+						0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+						0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+						0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+						0u8, 0u8, 0u8, 0u8,
+					]
+					var hdrLen: I64 = 0
+					var firstElem = true
+					for item in items {
+						if let .Table(elemTbl) = item {
+							if firstElem {
+								firstElem = false
+								if dst.Len() > startLen {
+									dst.Push(b'\n')
+								}
+								let hdrStart = dst.Len()
+								Append2Bytes(dst, b'[', b'[')
+								if let .Err(e) = AppendKeyPathToList(dst, prefix) {
+									_ = prefix.Pop()
+									PopEntriesTo(scratch, start)
+									return .Err(e)
+								}
+								Append3Bytes(dst, b']', b']', b'\n')
+								let hLen = dst.Len() - hdrStart
+								if hLen <= 64 {
+									hdrLen = hLen
+									fixed (dst) {
+										// SAFETY: `dst` is pinned by `fixed`; `[hdrStart, hdrStart + hLen)` is within `dst` and `hLen <= 64`.
+										unsafe {
+											let sp = dst.AsPtr() + hdrStart
+											var hi = 0
+											for hi < hLen {
+												hdrBuf[hi] = *(sp + hi)
+												hi += 1
+											}
+										}
+									}
+								}
+							} else if hdrLen > 0 {
+								if dst.Len() > startLen {
+									dst.Push(b'\n')
+								}
+								let base = dst.Len()
+								dst.Reserve(hdrLen)
+								fixed (dst) {
+									// SAFETY: `dst.Reserve(hdrLen)` guarantees capacity >= `base + hdrLen`; `hdrLen <= 64`; `dst` is pinned.
+									unsafe {
+										let dp = dst.AsPtr() + base
+										var hi = 0
+										for hi < hdrLen {
+											*(dp + hi) = hdrBuf[hi]
+											hi += 1
+										}
+										dst.SetLen(base + hdrLen)
+									}
+								}
+							} else {
+								if let .Err(e) = EmitSectionHeaderToList(dst, startLen, prefix, true) {
+									_ = prefix.Pop()
+									PopEntriesTo(scratch, start)
+									return .Err(e)
+								}
+							}
+							if !elemTbl.IsEmpty() {
+								let ok = EmitTableSectionsToList(dst, startLen, elemTbl, prefix, 2u8, true, scratch)
+								if let .Err(e) = ok {
+									_ = prefix.Pop()
+									PopEntriesTo(scratch, start)
+									return .Err(e)
+								}
+							}
+						}
+					}
+					_ = prefix.Pop()
+				}
+			}
+			i += 1
+		}
+	}
+
+	PopEntriesTo(scratch, start)
+	.Ok(true)
+}
+
+fun EstimateFormatCapacity(tbl: Map[String, Value]) -> I64 {
+	var est: I64 = 64
+	for _, v in tbl {
+		match v {
+			.Table(sub) => {
+				est += 32 + sub.Len() * 32
+			}
+			.Array(items) => {
+				est += 32 + items.Len() * 96
+			}
+			_ => {
+				est += 32
+			}
+		}
+	}
+	if est < 256 {
+		return 256
+	}
+	if est > 65536 {
+		return 65536
+	}
+	est
+}
+
+/// Deterministically serializes a `Map[String, Value]` table into caller-supplied byte buffer `dst`, returning bytes appended.
+pub fun FormatTableInto(tbl: Map[String, Value], dst: List[U8]) -> I64 ! TomlError {
+	let startLen = dst.Len()
+	let rootPrefix: List[String] = List[String].WithCapacity(4)
+	let scratch: List[FormatEntry] = List[FormatEntry].WithCapacity(16)
+	match EmitTableSectionsToList(dst, startLen, tbl, rootPrefix, 0u8, false, scratch) {
+		.Ok(_) => .Ok(dst.Len() - startLen)
+		.Err(e) => {
+			// SAFETY: `startLen <= dst.Len()` because `EmitTableSectionsToList` only appends; truncating restores `dst` on error.
+			unsafe {
+				dst.SetLen(startLen)
+			}
+			.Err(e)
+		}
+	}
+}
+
+/// Deterministically serializes a `Map[String, Value]` table into TOML v1.0 text.
+pub fun FormatTable(tbl: Map[String, Value]) -> String ! TomlError {
+	let dst = List[U8].WithCapacity(EstimateFormatCapacity(tbl))
+	_ = try FormatTableInto(tbl, dst)
+	.Ok(String.FromBytes(dst.AsSlice()))
+}
 
 /// Deterministically serializes a root `Value.Table` document into TOML v1.0 text (sorted scalar keys first, then `[subtables]` and `[[array_of_tables]]`).
 pub fun Format(val: Value) -> String ! TomlError {
 	match val {
 		.Table(tbl) => FormatTable(tbl)
-		_ => .Err(TomlError.New(.InvalidInput, "top-level value to Format must be Value.Table"))
+		_ => .Err(ErrInvalidInput("top-level value to Format must be Value.Table"))
 	}
 }
 
@@ -12,6 +530,6 @@ pub fun Format(val: Value) -> String ! TomlError {
 pub fun FormatInto(val: Value, dst: List[U8]) -> I64 ! TomlError {
 	match val {
 		.Table(tbl) => FormatTableInto(tbl, dst)
-		_ => .Err(TomlError.New(.InvalidInput, "top-level value to FormatInto must be Value.Table"))
+		_ => .Err(ErrInvalidInput("top-level value to FormatInto must be Value.Table"))
 	}
 }

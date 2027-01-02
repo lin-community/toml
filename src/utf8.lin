@@ -1,0 +1,145 @@
+// SIMD-accelerated UTF-8 validation helpers for String and Slice[U8] inputs.
+
+import core.bits
+import core.simd
+
+// Fast SIMD ASCII scan returning the first index with high bit set, or `n` if pure ASCII.
+// SAFETY: caller guarantees `sp` is non-null, pinned/valid for `[0, n)` with `n >= 0`.
+@NoGC
+unsafe fun FindNonAsciiSimdPtr(sp: *U8, n: I64) -> I64 {
+	var p = 0
+	// SAFETY: `sp` is valid for `[0, n)`; 64B loop checks `p + 64 <= n`, 16B loop checks `p + 16 <= n`, scalar checks `p < n`.
+	unsafe {
+		if n >= 16 {
+			let vHi = simd.U8x16.Splat(0x80 as U8)
+			let vZero = simd.U8x16.Zero()
+			for p + 64 <= n {
+				let v0 = simd.U8x16.Load(sp + p)
+				let v1 = simd.U8x16.Load(sp + p + 16)
+				let v2 = simd.U8x16.Load(sp + p + 32)
+				let v3 = simd.U8x16.Load(sp + p + 48)
+				let combined = v0.BitOr(v1).BitOr(v2.BitOr(v3))
+				if combined.BitAnd(vHi).EqMask(vZero) != 0xFFFFu32 {
+					break
+				}
+				p += 64
+			}
+			for p + 16 <= n {
+				let v = simd.U8x16.Load(sp + p)
+				let m = v.BitAnd(vHi).EqMask(vZero)
+				if m != 0xFFFFu32 {
+					return p + bits.TrailingZeros32(~m & 0xFFFFu32) as I64
+				}
+				p += 16
+			}
+		}
+		for p < n {
+			if *(sp + p) >= 0x80 as U8 {
+				return p
+			}
+			p += 1
+		}
+	}
+	n
+}
+
+// Validates UTF-8 using a 64-byte SIMD ASCII fast path before checking any multi-byte tail.
+fun IsValidUtf8Fast(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return true
+	}
+	var nonAscii = n
+	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed`; `s.AsPtr()` is valid for `[0, n)` with `n > 0`.
+		unsafe {
+			nonAscii = FindNonAsciiSimdPtr(s.AsPtr(), n)
+		}
+	}
+	if nonAscii == n {
+		return true
+	}
+	s[nonAscii..n].IsValidUtf8()
+}
+
+// Validates UTF-8 on a raw `Slice[U8]` using a 64-byte SIMD ASCII fast path.
+@NoGC
+fun IsValidUtf8SliceFast(src: Slice[U8]) -> Bool {
+	let n = src.Len()
+	if n == 0 {
+		return true
+	}
+	var ok = true
+	fixed (src) {
+		// SAFETY: `src` is pinned by `fixed`; `src.AsPtr()` is valid for `[0, n)` and every multi-byte read checks bounds first.
+		unsafe {
+			let sp = src.AsPtr()
+			var p = FindNonAsciiSimdPtr(sp, n)
+			for p < n {
+				let b0 = *(sp + p)
+				if b0 < 0x80 as U8 {
+					p += 1
+					continue
+				}
+				if b0 >= 0xC2 as U8 && b0 <= 0xDF as U8 {
+					if p + 1 >= n {
+						ok = false
+						break
+					}
+					let b1 = *(sp + p + 1)
+					if (b1 & (0xC0 as U8)) != 0x80 as U8 {
+						ok = false
+						break
+					}
+					p += 2
+				} else if b0 >= 0xE0 as U8 && b0 <= 0xEF as U8 {
+					if p + 2 >= n {
+						ok = false
+						break
+					}
+					let b1 = *(sp + p + 1)
+					let b2 = *(sp + p + 2)
+					if (b1 & (0xC0 as U8)) != 0x80 as U8 || (b2 & (0xC0 as U8)) != 0x80 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xE0 as U8 && b1 < 0xA0 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xED as U8 && b1 >= 0xA0 as U8 {
+						ok = false
+						break
+					}
+					p += 3
+				} else if b0 >= 0xF0 as U8 && b0 <= 0xF4 as U8 {
+					if p + 3 >= n {
+						ok = false
+						break
+					}
+					let b1 = *(sp + p + 1)
+					let b2 = *(sp + p + 2)
+					let b3 = *(sp + p + 3)
+					if (b1 & (0xC0 as U8)) != 0x80 as U8 ||
+							(b2 & (0xC0 as U8)) != 0x80 as U8 || (b3 & (0xC0 as U8)) != 0x80 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xF0 as U8 && b1 < 0x90 as U8 {
+						ok = false
+						break
+					}
+					if b0 == 0xF4 as U8 && b1 > 0x8F as U8 {
+						ok = false
+						break
+					}
+					p += 4
+				} else {
+					ok = false
+					break
+				}
+			}
+		}
+	}
+	ok
+}

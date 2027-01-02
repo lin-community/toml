@@ -1,162 +1,91 @@
-import std.strings
+// 128-bit power-of-5 tables, IEEE-754 bit casts, and exact BigInt decimal-to-binary64 rounding.
 
+import core.bits
+import core.mem
+
+struct Pow5Val {
+	hi: U64
+	lo: U64
+	exp2: I64
+}
+
+// Exact powers of 5 from 5^0 through 5^26 (all fit exactly in U64).
+const POW5_U64: Array[U64, 27] = [
+	1u64, 5u64, 25u64, 125u64, 625u64, 3125u64, 15625u64, 78125u64, 390625u64, 1953125u64,
+	9765625u64, 48828125u64, 244140625u64, 1220703125u64, 6103515625u64, 30517578125u64,
+	152587890625u64, 762939453125u64, 3814697265625u64, 19073486328125u64, 95367431640625u64,
+	476837158203125u64, 2384185791015625u64, 11920928955078125u64, 59604644775390625u64,
+	298023223876953125u64, 1490116119384765625u64,
+]
+
+// Truncated 128-bit normalized significands of 5^(27 * hi) for hi in [-13, 12] (index = hi + 13).
+const POW5_COARSE_HI: Array[U64, 26] = [
+	0x8049A4AC0C5811AEu64, 0xCF42894A5DCE35EAu64, 0xA76C582338ED2621u64, 0x873E4F75E2224E68u64,
+	0xDA7F5BF590966848u64, 0xB080392CC4349DECu64, 0x8E938662882AF53Eu64, 0xE65829B3046B0AFAu64,
+	0xBA121A4650E4DDEBu64, 0x964E858C91BA2655u64, 0xF2D56790AB41C2A2u64, 0xC428D05AA4751E4Cu64,
+	0x9E74D1B791E07E48u64, 0x8000000000000000u64, 0xCECB8F27F4200F3Au64, 0xA70C3C40A64E6C51u64,
+	0x86F0AC99B4E8DAFDu64, 0xDA01EE641A708DE9u64, 0xB01AE745B101E9E4u64, 0x8E41ADE9FBEBC27Du64,
+	0xE5D3EF282A242E81u64, 0xB9A74A0637CE2EE1u64, 0x95F83D0A1FB69CD9u64, 0xF24A01A73CF2DCCFu64,
+	0xC3B8358109E84F07u64, 0x9E19DB92B4E31BA9u64,
+]
+
+const POW5_COARSE_LO: Array[U64, 26] = [
+	0x205B896D777D6278u64, 0x52064CAC828675B9u64, 0xAF2AF2B80AF6F24Eu64, 0x5A7744A6E804A291u64,
+	0xAF39A475506A899Eu64, 0xBD8D794D96AACFB3u64, 0x547EB47B7282EE9Cu64, 0x0CB4A5A3112A5112u64,
+	0x92F34D62616CE413u64, 0x3A6A07F8D510F86Fu64, 0xFAE27299423FB9C3u64, 0xAA97E14C3C26B886u64,
+	0x775EA264CF55347Du64, 0x0000000000000000u64, 0x0000000000000000u64, 0x999090B65F67D924u64,
+	0x69A028BB3DED71A3u64, 0xE80E6F4820CC9495u64, 0x5EC05DCFF72E7F8Fu64, 0x14588F13BE847307u64,
+	0x8F1668C8A86DA5FAu64, 0x6D953E2BD7173692u64, 0x4ABDAF101564F98Eu64, 0xBC633B39673C8CECu64,
+	0x0A862F80EC4700C8u64, 0x6C07A2C26A8346D1u64,
+]
+
+const POW5_COARSE_EXP2: Array[I64, 26] = [
+	-942, -880, -817, -754, -692, -629, -566, -504, -441, -378, -316, -253, -190, -127, -65, -2, 61,
+	123, 186, 249, 311, 374, 437, 499, 562, 625,
+]
+
+// Returns normalized 128-bit `(hi, lo, exp2)` for `5^k` (`k in [-351, 350]`) such that
+// `M * 2^exp2 <= 5^k < (M + 4) * 2^exp2` and `2^127 <= M < 2^128`.
 @NoGC
-fun IsValueDelim(b: U8) -> Bool {
-	VALUE_DELIM_LUT[b as I64] != 0u8
+fun Pow5_128(k: I64) -> Pow5Val {
+	let hiIdx = if k >= 0 { k / 27 } else { (k - 26) / 27 }
+	let loIdx = k - hiIdx * 27
+	let ti = hiIdx + 13
+	let pHi = POW5_COARSE_HI[ti]
+	let pLo = POW5_COARSE_LO[ti]
+	let pExp2 = POW5_COARSE_EXP2[ti]
+	if loIdx == 0 {
+		return Pow5Val{ hi: pHi; lo: pLo; exp2: pExp2 }
+	}
+	let f = POW5_U64[loIdx]
+	let flz = bits.LeadingZeros64(f)
+	let fn = f << (flz as U64)
+	let prodLo = pLo as U128 * fn as U128
+	var prodHi = pHi as U128 * fn as U128 + (prodLo >> 64u128)
+	var rExp2 = pExp2 - flz + 64
+	if (prodHi >> 127u128) == 0u128 {
+		prodHi = (prodHi << 1u128) | ((prodLo >> 63u128) & 1u128)
+		rExp2 -= 1
+	}
+	Pow5Val{ hi: (prodHi >> 64u128) as U64; lo: prodHi as U64; exp2: rExp2 }
 }
 
 @NoGC
-fun HexVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' {
-		return (b - b'0') as I64
-	}
-	if b >= b'a' && b <= b'f' {
-		return 10 + (b - b'a') as I64
-	}
-	if b >= b'A' && b <= b'F' {
-		return 10 + (b - b'A') as I64
-	}
-	-1
-}
-
-@NoGC
-fun DaysInMonth(year: I64, month: I64) -> I64 {
-	if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
-		return 31
-	}
-	if month == 4 || month == 6 || month == 9 || month == 11 {
-		return 30
-	}
-	if month == 2 {
-		let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-		return if leap { 29 } else { 28 }
-	}
-	0
-}
-
-// SAFETY: caller guarantees `sp` is valid for `[start, start + count)`.
-@NoGC
-unsafe fun ParseFixedDigitsPtr(sp: *U8, start: I64, count: I64) -> I64 {
-	var acc: I64 = 0
-	// SAFETY: caller guarantees `sp` is valid for `[start, start + count)`.
+@Inline
+fun BitsToFloat(bits: U64) -> F64 {
+	// SAFETY: identical 8-byte IEEE-754 value bit-reinterpretation (`U64 -> F64`) via `core.mem.BitCast`.
 	unsafe {
-		var i = 0
-		for i < count {
-			let b = *(sp + start + i)
-			if b < b'0' || b > b'9' {
-				return -1
-			}
-			acc = acc * 10 + (b - b'0') as I64
-			i += 1
-		}
+		mem.BitCast[F64, U64](bits)
 	}
-	acc
 }
 
-// SAFETY: caller guarantees `sp` is valid for `[0, end)` and `0 <= start <= end`.
 @NoGC
-unsafe fun ParseTimeComponentPtr(sp: *U8, start: I64, end: I64) -> I64 {
-	if start + 8 > end {
-		return -1
-	}
-	var idx = start + 8
-	// SAFETY: caller guarantees `sp` is valid for `[start, end)` and `start + 8 <= end`.
+@Inline
+fun FloatToBits(v: F64) -> U64 {
+	// SAFETY: identical 8-byte IEEE-754 value bit-reinterpretation (`F64 -> U64`) via `core.mem.BitCast`.
 	unsafe {
-		if *(sp + start + 2) != b':' || *(sp + start + 5) != b':' {
-			return -1
-		}
-		let hh = ParseFixedDigitsPtr(sp, start, 2)
-		let mm = ParseFixedDigitsPtr(sp, start + 3, 2)
-		let ss = ParseFixedDigitsPtr(sp, start + 6, 2)
-		if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
-			return -1
-		}
-		if idx < end && *(sp + idx) == b'.' {
-			idx += 1
-			let fracStart = idx
-			for idx < end && IsAsciiDigit(*(sp + idx)) {
-				idx += 1
-			}
-			if idx == fracStart {
-				return -1
-			}
-		}
+		mem.BitCast[U64, F64](v)
 	}
-	idx
-}
-
-// SAFETY: caller guarantees `sp` is valid for `[start, end)` and `0 <= start <= end`.
-@NoGC
-unsafe fun IsValidDatetimePtr(sp: *U8, start: I64, end: I64) -> Bool {
-	let n = end - start
-	// SAFETY: caller guarantees `sp` is valid for `[start, end)`.
-	unsafe {
-		if n >= 8 && *(sp + start + 2) == b':' {
-			return ParseTimeComponentPtr(sp, start, end) == end
-		}
-		if n < 10 || *(sp + start + 4) != b'-' || *(sp + start + 7) != b'-' {
-			return false
-		}
-		let year = ParseFixedDigitsPtr(sp, start, 4)
-		let month = ParseFixedDigitsPtr(sp, start + 5, 2)
-		let day = ParseFixedDigitsPtr(sp, start + 8, 2)
-		if year < 0 || month < 1 || month > 12 {
-			return false
-		}
-		let maxDay = DaysInMonth(year, month)
-		if day < 1 || day > maxDay {
-			return false
-		}
-		if n == 10 {
-			return true
-		}
-
-		let sep = *(sp + start + 10)
-		if sep != b'T' && sep != b't' && sep != b' ' {
-			return false
-		}
-		let afterTime = ParseTimeComponentPtr(sp, start + 11, end)
-		if afterTime < 0 {
-			return false
-		}
-		if afterTime == end {
-			return true
-		}
-
-		let tz = *(sp + afterTime)
-		if tz == b'Z' || tz == b'z' {
-			return afterTime + 1 == end
-		}
-		if tz == b'+' || tz == b'-' {
-			if afterTime + 6 != end {
-				return false
-			}
-			if *(sp + afterTime + 3) != b':' {
-				return false
-			}
-			let oh = ParseFixedDigitsPtr(sp, afterTime + 1, 2)
-			let om = ParseFixedDigitsPtr(sp, afterTime + 4, 2)
-			return oh >= 0 && oh <= 23 && om >= 0 && om <= 59
-		}
-	}
-	false
-}
-
-/// Returns `true` if `tok` is a valid TOML v1.0 RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, or Local Time.
-@NoGC
-pub fun IsValidDatetime(tok: String) -> Bool {
-	let n = tok.Len()
-	if n < 8 {
-		return false
-	}
-	var valid = false
-	fixed (tok) {
-		// SAFETY: `tok` is pinned by `fixed`; `tok.AsPtr()` is valid for `[0, n)`.
-		unsafe {
-			valid = IsValidDatetimePtr(tok.AsPtr(), 0, n)
-		}
-	}
-	valid
 }
 
 @NoGC
@@ -189,164 +118,6 @@ fun ValidateDigitUnderscoreRange(s: String, start: I64, end: I64, allowLeadingZe
 		i += 1
 	}
 	true
-}
-
-fun FormatLineErr(lineNum: I64, msg: String) -> TomlError {
-	TomlError.New(.Parse, "line " + lineNum.ToString() + ": " + msg)
-}
-
-fun ParseRadixIntSlice(s: String, start: I64, end: I64, base: I64, lineNum: I64) -> Value ! TomlError {
-	let n = end - start
-	if n <= 0 {
-		return .Err(FormatLineErr(lineNum, "missing digits after integer base prefix"))
-	}
-	var acc: I64 = 0
-	var errCode: I64 = 0 // 1=edge underscore, 2=double underscore, 3=bad digit, 4=overflow
-	fixed (s) {
-		// SAFETY: `s` is pinned by `fixed`; `[start, end)` is within `s`.
-		unsafe {
-			let sp = s.AsPtr()
-			if *(sp + start) == b'_' || *(sp + end - 1) == b'_' {
-				errCode = 1
-			} else {
-				let maxI64: I64 = 9223372036854775807
-				var prevUnderscore = false
-				var i = start
-				for i < end {
-					let b = *(sp + i)
-					if b == b'_' {
-						if prevUnderscore {
-							errCode = 2
-							break
-						}
-						prevUnderscore = true
-						i += 1
-						continue
-					}
-					prevUnderscore = false
-					var d: I64 = -1
-					if base == 16 {
-						d = HexVal(b)
-					} else if base == 8 {
-						if b >= b'0' && b <= b'7' {
-							d = (b - b'0') as I64
-						}
-					} else if base == 2 {
-						if b == b'0' || b == b'1' {
-							d = (b - b'0') as I64
-						}
-					}
-					if d < 0 {
-						errCode = 3
-						break
-					}
-					if acc > (maxI64 - d) / base {
-						errCode = 4
-						break
-					}
-					acc = acc * base + d
-					i += 1
-				}
-			}
-		}
-	}
-	if errCode == 1 {
-		return .Err(FormatLineErr(lineNum, "invalid leading or trailing underscore in integer"))
-	}
-	if errCode == 2 {
-		return .Err(FormatLineErr(lineNum, "consecutive underscores in integer"))
-	}
-	if errCode == 3 {
-		return .Err(FormatLineErr(lineNum, "invalid digit for base-" + base.ToString() + " integer"))
-	}
-	if errCode == 4 {
-		return .Err(FormatLineErr(lineNum, "integer literal overflows I64"))
-	}
-	.Ok(.Int(acc))
-}
-
-fun ParseDecimalIntSlice(s: String, start: I64, end: I64, lineNum: I64) -> Value ! TomlError {
-	var acc: U64 = 0u64
-	var neg = false
-	var errCode: I64 = 0 // 1=invalid, 2=overflow
-	fixed (s) {
-		// SAFETY: `s` is pinned by `fixed`; `[start, end)` is within `s`.
-		unsafe {
-			let sp = s.AsPtr()
-			var p = start
-			let b0 = *(sp + p)
-			if b0 == b'+' {
-				p += 1
-			} else if b0 == b'-' {
-				neg = true
-				p += 1
-			}
-			if p >= end {
-				errCode = 1
-			} else {
-				let first = *(sp + p)
-				let last = *(sp + end - 1)
-				if !IsAsciiDigit(first) || !IsAsciiDigit(last) || (first == b'0' && end - p > 1) {
-					errCode = 1
-				} else {
-					let limit: U64 = if neg {
-						0x8000000000000000u64
-					} else {
-						0x7FFFFFFFFFFFFFFFu64
-					}
-					var prevUnderscore = false
-					var i = p
-					for i < end {
-						let b = *(sp + i)
-						if b == b'_' {
-							if prevUnderscore {
-								errCode = 1
-								break
-							}
-							prevUnderscore = true
-						} else if b >= b'0' && b <= b'9' {
-							prevUnderscore = false
-							let d = (b - b'0') as U64
-							if acc > (limit - d) / 10u64 {
-								errCode = 2
-								break
-							}
-							acc = acc * 10u64 + d
-						} else {
-							errCode = 1
-							break
-						}
-						i += 1
-					}
-				}
-			}
-		}
-	}
-	if errCode == 1 {
-		return .Err(FormatLineErr(lineNum, "invalid integer literal '" + s[start..end] + "'"))
-	}
-	if errCode == 2 {
-		return .Err(FormatLineErr(lineNum, "integer literal overflows I64: '" + s[start..end] + "'"))
-	}
-	if !neg {
-		return .Ok(.Int(acc as I64))
-	}
-	if acc == 0u64 {
-		return .Ok(.Int(0))
-	}
-	if acc == 0x8000000000000000u64 {
-		return .Ok(.Int(0x8000000000000000u64 as I64))
-	}
-	.Ok(.Int(0 - acc as I64))
-}
-
-@NoGC
-fun BitsToFloat(bits: U64) -> F64 {
-	// SAFETY: identical-size stack IEEE-754 bit reinterpretation (F64 <-> U64).
-	unsafe {
-		var b = bits
-		*(&b as *F64)
-	}
 }
 
 fun Big2FromDecimal(digits: String) -> List[U64] {
@@ -411,15 +182,10 @@ fun Big2BitLen(a: List[U64]) -> I64 {
 	if i < 0 {
 		return 0
 	}
-	var v = a[i]
-	var bits = 0
-	for v > 0u64 {
-		v = v >> 1u64
-		bits += 1
-	}
-	i * 32 + bits
+	i * 32 + (64 - bits.LeadingZeros64(a[i]))
 }
 
+@Inline
 fun Big2ShiftedLimb(b: List[U64], idx: I64, limbShift: I64, bitShift: U64) -> U64 {
 	let src = idx - limbShift
 	if bitShift == 0u64 {
@@ -440,10 +206,9 @@ fun Big2ShiftedLimb(b: List[U64], idx: I64, limbShift: I64, bitShift: U64) -> U6
 	lo | hi
 }
 
-fun Big2CmpShift(a: List[U64], b: List[U64], shift: I64) -> I64 {
+fun Big2CmpShiftWithBitLen(a: List[U64], b: List[U64], bbl: I64, shift: I64) -> I64 {
 	let limbShift = shift / 32
 	let bitShift = (shift % 32) as U64
-	let bbl = Big2BitLen(b)
 	let shiftedBits = if bbl == 0 { 0 } else { bbl + shift }
 	let blen = (shiftedBits + 31) / 32
 	let alen = a.Len()
@@ -461,6 +226,10 @@ fun Big2CmpShift(a: List[U64], b: List[U64], shift: I64) -> I64 {
 		idx -= 1
 	}
 	0
+}
+
+fun Big2CmpShift(a: List[U64], b: List[U64], shift: I64) -> I64 {
+	Big2CmpShiftWithBitLen(a, b, Big2BitLen(b), shift)
 }
 
 fun Big2SubShift(a: List[U64], b: List[U64], shift: I64) {
@@ -517,11 +286,12 @@ struct Big2DivResult {
 
 fun Big2DivFloor(A: List[U64], B: List[U64]) -> Big2DivResult {
 	let rem = Big2Copy(A)
+	let bbl = Big2BitLen(B)
 	var q = 0u64
 	var bit = 52
 	for bit >= 0 {
 		let sh = bit as I64
-		if Big2CmpShift(rem, B, sh) >= 0 {
+		if Big2CmpShiftWithBitLen(rem, B, bbl, sh) >= 0 {
 			Big2SubShift(rem, B, sh)
 			q = q | (1u64 << (bit as U64))
 		}
@@ -530,6 +300,7 @@ fun Big2DivFloor(A: List[U64], B: List[U64]) -> Big2DivResult {
 	Big2DivResult{ q: q; rem: rem }
 }
 
+@Cold
 fun DecimalDigitsToBits(digits: String, decExp: I64, neg: Bool, sticky: Bool) -> U64 {
 	let order = decExp + digits.Len() - 1
 	let signBit = if neg { 0x8000000000000000u64 } else { 0u64 }
@@ -551,11 +322,11 @@ fun DecimalDigitsToBits(digits: String, decExp: I64, neg: Bool, sticky: Bool) ->
 	let s = bn - bd
 	var ratioExp = s
 	if s >= 0 {
-		if Big2CmpShift(numer, denom, s) < 0 {
+		if Big2CmpShiftWithBitLen(numer, denom, bd, s) < 0 {
 			ratioExp = s - 1
 		}
 	} else {
-		if Big2CmpShift(denom, numer, -s) <= 0 {
+		if Big2CmpShiftWithBitLen(denom, numer, bn, -s) <= 0 {
 			ratioExp = s
 		} else {
 			ratioExp = s - 1

@@ -1,965 +1,141 @@
-import std.strings
+// Pure-Lin RFC 3339 / ISO 8601 TOML v1.0 datetime validation.
 
-// Fast single-pass exact IEEE-754 float parser for mantissa < 2^53 and |decExp| <= 22;
-// falls back to exact arbitrary-precision BigInt rounding (`ParseTomlFloatSlow`) otherwise.
-fun ParseTomlFloatSlice(s: String, start: I64, end: I64, lineNum: I64) -> Value ! TomlError {
-	var fastOk = false
-	var fastVal: F64 = 0.0
-	var needSlow = false
-	fixed (s) {
-		// SAFETY: `s` is pinned by `fixed`; `[start, end)` is within `s`.
-		unsafe {
-			let sp = s.AsPtr()
-			var p = start
-			var neg = false
-			let b0 = *(sp + p)
-			if b0 == b'+' {
-				p += 1
-			} else if b0 == b'-' {
-				neg = true
-				p += 1
-			}
-			if p < end {
-				// Integer part: [p, intEnd)
-				var mant: U64 = 0u64
-				var sigDigits: I64 = 0
-				var prevUnder = false
-				var intValid = true
-				var seenIntDigit = false
-				var intFirstZero = false
-				var intDigitsOrUnder: I64 = 0
-				for p < end {
-					let b = *(sp + p)
-					if b == b'.' || b == b'e' || b == b'E' {
-						break
-					}
-					if b == b'_' {
-						if !seenIntDigit || prevUnder {
-							intValid = false
-							break
-						}
-						prevUnder = true
-						intDigitsOrUnder += 1
-					} else if b >= b'0' && b <= b'9' {
-						if !seenIntDigit && b == b'0' {
-							intFirstZero = true
-						}
-						seenIntDigit = true
-						prevUnder = false
-						intDigitsOrUnder += 1
-						let d = (b - b'0') as U64
-						if sigDigits > 0 || d != 0u64 {
-							sigDigits += 1
-							if sigDigits <= 18 {
-								mant = mant * 10u64 + d
-							}
-						}
-					} else {
-						intValid = false
-						break
-					}
-					p += 1
-				}
-				if intValid && seenIntDigit && !prevUnder && !(intFirstZero && intDigitsOrUnder > 1) {
-					var fracCount: I64 = 0
-					var fracValid = true
-					var hasDot = false
-					if p < end && *(sp + p) == b'.' {
-						hasDot = true
-						p += 1
-						var seenFrac = false
-						prevUnder = false
-						for p < end {
-							let b = *(sp + p)
-							if b == b'e' || b == b'E' {
-								break
-							}
-							if b == b'_' {
-								if !seenFrac || prevUnder {
-									fracValid = false
-									break
-								}
-								prevUnder = true
-							} else if b >= b'0' && b <= b'9' {
-								seenFrac = true
-								prevUnder = false
-								fracCount += 1
-								let d = (b - b'0') as U64
-								if sigDigits > 0 || d != 0u64 {
-									sigDigits += 1
-									if sigDigits <= 18 {
-										mant = mant * 10u64 + d
-									}
-								}
-							} else {
-								fracValid = false
-								break
-							}
-							p += 1
-						}
-						if !seenFrac || prevUnder {
-							fracValid = false
-						}
-					}
-					var expVal: I64 = 0
-					var expValid = true
-					var hasExp = false
-					if fracValid && p < end && (*(sp + p) == b'e' || *(sp + p) == b'E') {
-						hasExp = true
-						p += 1
-						var expNeg = false
-						if p < end {
-							let eb0 = *(sp + p)
-							if eb0 == b'+' {
-								p += 1
-							} else if eb0 == b'-' {
-								expNeg = true
-								p += 1
-							}
-						}
-						var seenExp = false
-						prevUnder = false
-						for p < end {
-							let b = *(sp + p)
-							if b == b'_' {
-								if !seenExp || prevUnder {
-									expValid = false
-									break
-								}
-								prevUnder = true
-							} else if b >= b'0' && b <= b'9' {
-								seenExp = true
-								prevUnder = false
-								if expVal < 100000 {
-									expVal = expVal * 10 + (b - b'0') as I64
-								}
-							} else {
-								expValid = false
-								break
-							}
-							p += 1
-						}
-						if !seenExp || prevUnder {
-							expValid = false
-						}
-						if expNeg {
-							expVal = -expVal
-						}
-					}
-					if fracValid && expValid && p == end && (hasDot || hasExp) {
-						if sigDigits == 0 {
-							fastVal = if neg { -0.0 } else { 0.0 }
-							fastOk = true
-						} else {
-							let decExp = expVal - fracCount
-							// Clinger's theorem: exact IEEE-754 F64 when mant < 2^53 and |decExp| <= 22.
-							if sigDigits <= 16 && mant <= 9007199254740991u64 {
-								if decExp >= 0 && decExp <= 22 {
-									let mag = mant as F64 * POW10_F64[decExp]
-									fastVal = if neg { -mag } else { mag }
-									fastOk = true
-								} else if decExp < 0 && decExp >= -22 {
-									let mag = mant as F64 / POW10_F64[-decExp]
-									fastVal = if neg { -mag } else { mag }
-									fastOk = true
-								} else {
-									needSlow = true
-								}
-							} else {
-								needSlow = true
-							}
-						}
-					} else {
-						// Syntax error: delegate to slow parser for detailed error message.
-						needSlow = true
-					}
-				} else {
-					needSlow = true
-				}
-			} else {
-				needSlow = true
-			}
-		}
+@NoGC
+fun DaysInMonth(year: I64, month: I64) -> I64 {
+	if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+		return 31
 	}
-	if fastOk {
-		return .Ok(.Float(fastVal))
+	if month == 4 || month == 6 || month == 9 || month == 11 {
+		return 30
 	}
-	if needSlow {
-		return ParseTomlFloatSlow(s[start..end], lineNum)
+	if month == 2 {
+		let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+		return if leap { 29 } else { 28 }
 	}
-	ParseTomlFloatSlow(s[start..end], lineNum)
+	0
 }
 
-fun ParseTomlFloatSlow(tok: String, lineNum: I64) -> Value ! TomlError {
-	var idx = 0
-	var neg = false
-	if tok.ByteAt(0) == b'+' {
-		idx = 1
-	} else if tok.ByteAt(0) == b'-' {
-		neg = true
-		idx = 1
-	}
-	let tokLen = tok.Len()
-	if idx >= tokLen {
-		return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
-	}
-
-	var expPos: I64 = -1
-	var i = idx
-	for i < tokLen {
-		let b = tok.ByteAt(i)
-		if b == b'e' || b == b'E' {
-			if expPos >= 0 {
-				return .Err(FormatLineErr(lineNum, "multiple exponent markers in float '" + tok + "'"))
-			}
-			expPos = i
-		}
-		i += 1
-	}
-
-	let mantEnd = if expPos >= 0 { expPos } else { tokLen }
-	let mantStart = idx
-	var expVal: I64 = 0
-	if expPos >= 0 {
-		let expRawStart = expPos + 1
-		if expRawStart >= tokLen {
-			return .Err(FormatLineErr(lineNum, "missing exponent digits in float '" + tok + "'"))
-		}
-		var eIdx = expRawStart
-		var expNeg = false
-		let firstExp = tok.ByteAt(eIdx)
-		if firstExp == b'+' {
-			eIdx += 1
-		} else if firstExp == b'-' {
-			expNeg = true
-			eIdx += 1
-		}
-		if !ValidateDigitUnderscoreRange(tok, eIdx, tokLen, true) {
-			return .Err(FormatLineErr(lineNum, "invalid float exponent in '" + tok + "'"))
-		}
-		var ei = eIdx
-		for ei < tokLen {
-			let eb = tok.ByteAt(ei)
-			if eb != b'_' {
-				if expVal < 100000 {
-					expVal = expVal * 10 + (eb - b'0') as I64
-				}
-			}
-			ei += 1
-		}
-		if expNeg {
-			expVal = -expVal
-		}
-	}
-
-	var dotPos: I64 = -1
-	i = mantStart
-	for i < mantEnd {
-		if tok.ByteAt(i) == b'.' {
-			if dotPos >= 0 {
-				return .Err(FormatLineErr(lineNum, "multiple decimal points in float '" + tok + "'"))
-			}
-			dotPos = i
-		}
-		i += 1
-	}
-
-	var intEnd = mantEnd
-	var fracStart = mantEnd
-	var fracEnd = mantEnd
-	if dotPos >= 0 {
-		intEnd = dotPos
-		fracStart = dotPos + 1
-		fracEnd = mantEnd
-		if !ValidateDigitUnderscoreRange(tok, mantStart, intEnd, false) ||
-				!ValidateDigitUnderscoreRange(tok, fracStart, fracEnd, true) {
-			return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
-		}
-	} else {
-		if expPos < 0 || !ValidateDigitUnderscoreRange(tok, mantStart, intEnd, false) {
-			return .Err(FormatLineErr(lineNum, "invalid float literal '" + tok + "'"))
-		}
-	}
-
-	let digitsBuilder = StringBuilder.WithCapacity(mantEnd - mantStart + 1)
-	var fracCount: I64 = 0
-	i = mantStart
-	for i < intEnd {
-		let b = tok.ByteAt(i)
-		if b != b'_' {
-			digitsBuilder.AppendByte(b)
-		}
-		i += 1
-	}
-	i = fracStart
-	for i < fracEnd {
-		let b = tok.ByteAt(i)
-		if b != b'_' {
-			digitsBuilder.AppendByte(b)
-			fracCount += 1
-		}
-		i += 1
-	}
-	let rawDigits = digitsBuilder.Build()
-	var firstNonZero = 0
-	for firstNonZero < rawDigits.Len() && rawDigits.ByteAt(firstNonZero) == b'0' {
-		firstNonZero += 1
-	}
-	if firstNonZero >= rawDigits.Len() {
-		let zero = if neg { -0.0 } else { 0.0 }
-		return .Ok(.Float(zero))
-	}
-	let digits = rawDigits[firstNonZero..rawDigits.Len()]
-	var workDigits = digits
-	var workDecExp = expVal - fracCount
-	var sticky = false
-	if workDigits.Len() > MAX_SIGNIFICANT_DIGITS {
-		let dropped = workDigits.Len() - MAX_SIGNIFICANT_DIGITS
-		workDigits = workDigits[0..MAX_SIGNIFICANT_DIGITS]
-		workDecExp += dropped
-		var tailIdx = firstNonZero + MAX_SIGNIFICANT_DIGITS
-		for tailIdx < rawDigits.Len() {
-			if rawDigits.ByteAt(tailIdx) != b'0' {
-				sticky = true
-				break
-			}
-			tailIdx += 1
-		}
-	}
-	let bits = DecimalDigitsToBits(workDigits, workDecExp, neg, sticky)
-	.Ok(.Float(BitsToFloat(bits)))
-}
-
-// Single-pass zero-slice scalar classifier and parser operating directly on `s[start..end]`.
-fun ClassifyAndParseScalarAt(s: String, start: I64, end: I64, lineNum: I64) -> Value ! TomlError {
-	let n = end - start
-	if n <= 0 {
-		return .Err(FormatLineErr(lineNum, "expected value"))
-	}
-
-	// Fast zero-slice scan: detect bools, special floats, radix prefixes, simple ints, floats, and datetimes.
-	var kind: I64 = 0 // 0=decimal_int, 1=true, 2=false, 3=+inf, 4=-inf, 5=nan, 6=hex, 7=oct, 8=bin, 9=datetime, 10=float, 11=fast_int
-	var fastInt: I64 = 0
-	var dtValid = false
-	fixed (s) {
-		// SAFETY: `s` is pinned by `fixed`; `[start, end)` is within `s`.
-		unsafe {
-			let sp = s.AsPtr()
-			let b0 = *(sp + start)
-			if b0 == b't' {
-				if n == 4 && *(sp + start + 1) == b'r' && *(sp + start + 2) == b'u' && *(sp + start + 3) == b'e' {
-					kind = 1
-				}
-			} else if b0 == b'f' {
-				if n == 5 && *(sp + start + 1) == b'a' && *(sp + start + 2) == b'l' &&
-						*(sp + start + 3) == b's' && *(sp + start + 4) == b'e' {
-					kind = 2
-				}
-			} else if b0 == b'i' {
-				if n == 3 && *(sp + start + 1) == b'n' && *(sp + start + 2) == b'f' {
-					kind = 3
-				}
-			} else if b0 == b'n' {
-				if n == 3 && *(sp + start + 1) == b'a' && *(sp + start + 2) == b'n' {
-					kind = 5
-				}
-			} else if b0 == b'+' && n == 4 {
-				let b1 = *(sp + start + 1)
-				let b2 = *(sp + start + 2)
-				let b3 = *(sp + start + 3)
-				if b1 == b'i' && b2 == b'n' && b3 == b'f' {
-					kind = 3
-				} else if b1 == b'n' && b2 == b'a' && b3 == b'n' {
-					kind = 5
-				}
-			} else if b0 == b'-' && n == 4 {
-				let b1 = *(sp + start + 1)
-				let b2 = *(sp + start + 2)
-				let b3 = *(sp + start + 3)
-				if b1 == b'i' && b2 == b'n' && b3 == b'f' {
-					kind = 4
-				} else if b1 == b'n' && b2 == b'a' && b3 == b'n' {
-					kind = 5
-				}
-			}
-
-			if kind == 0 {
-				if b0 == b'0' && n >= 2 {
-					let b1 = *(sp + start + 1)
-					if b1 == b'x' {
-						kind = 6
-					} else if b1 == b'o' {
-						kind = 7
-					} else if b1 == b'b' {
-						kind = 8
-					}
-				}
-			}
-
-			if kind == 0 {
-				// Fast unsigned decimal integer check (1..18 pure ASCII digits, no leading zero when n > 1).
-				if b0 >= b'0' && b0 <= b'9' && n <= 18 && !(b0 == b'0' && n > 1) {
-					var acc: I64 = (b0 - b'0') as I64
-					var allDigits = true
-					var i = 1
-					for i < n {
-						let b = *(sp + start + i)
-						if b >= b'0' && b <= b'9' {
-							acc = acc * 10 + (b - b'0') as I64
-							i += 1
-						} else {
-							allDigits = false
-							break
-						}
-					}
-					if allDigits {
-						fastInt = acc
-						kind = 11
-					}
-				}
-			}
-
-			if kind == 0 {
-				var flags: I64 = 0
-				var i = 0
-				for i < n {
-					let b = *(sp + start + i)
-					if b == b':' {
-						flags = flags | 1
-					} else if b == b'-' {
-						if i > 0 {
-							let prev = *(sp + start + i - 1)
-							if prev != b'e' && prev != b'E' {
-								flags = flags | 2
-							}
-						}
-					} else if b == b'.' {
-						flags = flags | 4
-					} else if b == b'e' || b == b'E' {
-						flags = flags | 8
-					}
-					i += 1
-				}
-				let isDatetimeCand = (flags & 1) != 0 || (n >= 5 && IsAsciiDigit(b0) && (flags & 2) != 0)
-				if isDatetimeCand {
-					kind = 9
-					dtValid = IsValidDatetimePtr(sp, start, end)
-				} else if (flags & 12) != 0 {
-					kind = 10
-				}
-			}
-		}
-	}
-
-	if kind == 11 {
-		return .Ok(.Int(fastInt))
-	}
-	if kind == 1 {
-		return .Ok(.Bool(true))
-	}
-	if kind == 2 {
-		return .Ok(.Bool(false))
-	}
-	if kind == 3 {
-		return .Ok(.Float(1.0 / 0.0))
-	}
-	if kind == 4 {
-		return .Ok(.Float(-1.0 / 0.0))
-	}
-	if kind == 5 {
-		return .Ok(.Float(0.0 / 0.0))
-	}
-	if kind == 6 {
-		return ParseRadixIntSlice(s, start + 2, end, 16, lineNum)
-	}
-	if kind == 7 {
-		return ParseRadixIntSlice(s, start + 2, end, 8, lineNum)
-	}
-	if kind == 8 {
-		return ParseRadixIntSlice(s, start + 2, end, 2, lineNum)
-	}
-	if kind == 9 {
-		let tok = s[start..end]
-		if dtValid {
-			return .Ok(.Datetime(tok))
-		}
-		return .Err(FormatLineErr(lineNum, "invalid datetime literal '" + tok + "'"))
-	}
-	if kind == 10 {
-		return ParseTomlFloatSlice(s, start, end, lineNum)
-	}
-	ParseDecimalIntSlice(s, start, end, lineNum)
-}
-
-enum TableState {
-	ImplicitHeader
-	ExplicitHeader
-	DottedOpen(I64)
-}
-
-enum ChildKind {
-	SubTable(I64)
-	ArrayOfTables(I64)
-}
-
-struct BuildTable {
-	state: TableState
-	map: Map[String, Value]
-	children: ?Map[String, ChildKind]
-	depth: I64
-}
-
-struct Parser {
-	src: String
-	pos: I64
-	line: I64
-	nextScopeId: I64
-	tables: List[BuildTable]
-}
-
-def Parser {
-	fun New(src: String) -> Parser {
-		var startPos = 0
-		if src.Len() >= UTF8_BOM_LEN && src.ByteAt(0) == UTF8_BOM_0 &&
-				src.ByteAt(1) == UTF8_BOM_1 && src.ByteAt(2) == UTF8_BOM_2 {
-			startPos = UTF8_BOM_LEN
-		}
-		let tbls: List[BuildTable] = List[BuildTable].WithCapacity(16)
-		let rootMap: Map[String, Value] = Map[String, Value].WithCapacity(8)
-		tbls.Push(BuildTable{
-			state: .ExplicitHeader
-			map: rootMap
-			children: .None
-			depth: 0
-		})
-		Parser{
-			src: src
-			pos: startPos
-			line: 1
-			nextScopeId: 1
-			tables: tbls
-		}
-	}
-
-	fun AllocScopeId(var self) -> I64 {
-		let id = self.nextScopeId
-		self.nextScopeId += 1
-		id
-	}
-
-	fun NewTable(var self, st: TableState, depth: I64, cap: I64) -> I64 {
-		let id = self.tables.Len()
-		let empty: Map[String, Value] = Map[String, Value].WithCapacity(cap)
-		self.tables.Push(BuildTable{
-			state: st
-			map: empty
-			children: .None
-			depth: depth
-		})
-		id
-	}
-
-	fun EnsureChildrenMap(var self, tid: I64) -> Map[String, ChildKind] {
-		var tbl = self.tables[tid]
-		match tbl.children {
-			.Some(cm) => cm
-			.None => {
-				let cm: Map[String, ChildKind] = Map[String, ChildKind].WithCapacity(4)
-				tbl.children = .Some(cm)
-				self.tables.Set(tid, tbl)
-				cm
-			}
-		}
-	}
-
-	fun SkipWs(var self) {
-		let s = self.src
-		let n = s.Len()
-		var p = self.pos
-		if p >= n {
-			return
-		}
-		let b0 = s.ByteAt(p)
-		if b0 != b' ' && b0 != b'\t' {
-			return
-		}
-		fixed (s) {
-			// SAFETY: `s` is pinned by `fixed`; `p` stays within `[0, n)`.
-			unsafe {
-				let sp = s.AsPtr()
-				p += 1
-				for p < n {
-					let b = *(sp + p)
-					if b != b' ' && b != b'\t' {
-						break
-					}
-					p += 1
-				}
-			}
-		}
-		self.pos = p
-	}
-
-	fun ConsumeNewline(var self) -> Bool ! TomlError {
-		let s = self.src
-		let n = s.Len()
-		if self.pos >= n {
-			return .Ok(false)
-		}
-		let b = s.ByteAt(self.pos)
-		if b == b'\n' {
-			self.pos += 1
-			self.line += 1
-			return .Ok(true)
-		}
-		if b == b'\r' {
-			if self.pos + 1 < n && s.ByteAt(self.pos + 1) == b'\n' {
-				self.pos += 2
-				self.line += 1
-				return .Ok(true)
-			}
-			return .Err(FormatLineErr(self.line, #"bare carriage return '\r' without '\n'"#))
-		}
-		.Ok(false)
-	}
-
-	fun SkipComment(var self) -> Bool ! TomlError {
-		let s = self.src
-		let n = s.Len()
-		if self.pos >= n || s.ByteAt(self.pos) != b'#' {
-			return .Ok(false)
-		}
-		var stop = self.pos + 1
-		var errKind: I64 = 0 // 1=bare CR, 2=invalid ctrl
-		fixed (s) {
-			// SAFETY: `s` is pinned by `fixed`; `stop` is in `[0, n]`.
-			unsafe {
-				let sp = s.AsPtr()
-				stop = ScanCommentPtr(sp, stop, n)
-				if stop < n {
-					let b = *(sp + stop)
-					if b == b'\n' {
-						// valid end of comment
-					} else if b == b'\r' {
-						if !(stop + 1 < n && *(sp + stop + 1) == b'\n') {
-							errKind = 1
-						}
-					} else {
-						errKind = 2
-					}
-				}
-			}
-		}
-		self.pos = stop
-		if errKind == 1 {
-			return .Err(FormatLineErr(self.line, "bare carriage return in comment"))
-		}
-		if errKind == 2 {
-			return .Err(FormatLineErr(self.line, "invalid control character in comment"))
-		}
-		.Ok(true)
-	}
-
-	fun SkipWsCommentsAndNewlines(var self) -> Bool ! TomlError {
-		let s = self.src
-		let n = s.Len()
-		var p = self.pos
-		var ln = self.line
-		var errKind: I64 = 0 // 1=bare CR newline, 2=bare CR comment, 3=ctrl comment
-		fixed (s) {
-			// SAFETY: `s` is pinned by `fixed`; `p` stays within `[0, n]`.
-			unsafe {
-				let sp = s.AsPtr()
-				for p < n {
-					let b = *(sp + p)
-					if b == b' ' || b == b'\t' {
-						p += 1
-					} else if b == b'\n' {
-						p += 1
-						ln += 1
-					} else if b == b'\r' {
-						if p + 1 < n && *(sp + p + 1) == b'\n' {
-							p += 2
-							ln += 1
-						} else {
-							errKind = 1
-							break
-						}
-					} else if b == b'#' {
-						p = ScanCommentPtr(sp, p + 1, n)
-						if p < n {
-							let cb = *(sp + p)
-							if cb == b'\n' {
-								p += 1
-								ln += 1
-							} else if cb == b'\r' {
-								if p + 1 < n && *(sp + p + 1) == b'\n' {
-									p += 2
-									ln += 1
-								} else {
-									errKind = 2
-									break
-								}
-							} else {
-								errKind = 3
-								break
-							}
-						}
-					} else {
-						break
-					}
-				}
-			}
-		}
-		self.pos = p
-		self.line = ln
-		if errKind == 1 {
-			return .Err(FormatLineErr(self.line, #"bare carriage return '\r' without '\n'"#))
-		}
-		if errKind == 2 {
-			return .Err(FormatLineErr(self.line, "bare carriage return in comment"))
-		}
-		if errKind == 3 {
-			return .Err(FormatLineErr(self.line, "invalid control character in comment"))
-		}
-		.Ok(true)
-	}
-
-	fun ExpectEndOfStatement(var self) -> Bool ! TomlError {
-		let s = self.src
-		let n = s.Len()
-		var p = self.pos
-		var ln = self.line
-		var errKind: I64 = 0 // 1=bare CR, 2=bare CR comment, 3=ctrl comment, 4=trailing tokens
-		fixed (s) {
-			// SAFETY: `s` is pinned by `fixed`; `p` stays within `[0, n]`.
-			unsafe {
-				let sp = s.AsPtr()
-				for p < n {
-					let b = *(sp + p)
-					if b != b' ' && b != b'\t' {
-						break
-					}
-					p += 1
-				}
-				if p < n && *(sp + p) == b'#' {
-					p = ScanCommentPtr(sp, p + 1, n)
-					if p < n {
-						let cb = *(sp + p)
-						if cb == b'\n' {
-							// handled below
-						} else if cb == b'\r' {
-							if !(p + 1 < n && *(sp + p + 1) == b'\n') {
-								errKind = 2
-							}
-						} else {
-							errKind = 3
-						}
-					}
-				}
-				if errKind == 0 && p < n {
-					let b = *(sp + p)
-					if b == b'\n' {
-						p += 1
-						ln += 1
-					} else if b == b'\r' {
-						if p + 1 < n && *(sp + p + 1) == b'\n' {
-							p += 2
-							ln += 1
-						} else {
-							errKind = 1
-						}
-					} else {
-						errKind = 4
-					}
-				}
-			}
-		}
-		self.pos = p
-		self.line = ln
-		if errKind == 1 {
-			return .Err(FormatLineErr(self.line, #"bare carriage return '\r' without '\n'"#))
-		}
-		if errKind == 2 {
-			return .Err(FormatLineErr(self.line, "bare carriage return in comment"))
-		}
-		if errKind == 3 {
-			return .Err(FormatLineErr(self.line, "invalid control character in comment"))
-		}
-		if errKind == 4 {
-			return .Err(FormatLineErr(self.line, "expected newline or end of file after statement"))
-		}
-		.Ok(true)
-	}
-
-	fun ParseUnicodeEscape(var self, count: I64) -> Char ! TomlError {
-		if self.pos + count > self.src.Len() {
-			return .Err(FormatLineErr(self.line, "incomplete Unicode escape sequence"))
-		}
-		var code: I64 = 0
+// SAFETY: caller guarantees `sp` is non-null, pinned/valid for reads in `[start, start + count)`, with `0 <= start` and `count >= 0`.
+@NoGC
+unsafe fun ParseFixedDigitsPtr(sp: *U8, start: I64, count: I64) -> I64 {
+	var acc: I64 = 0
+	// SAFETY: `sp` is valid for `[start, start + count)` by caller contract; `i` stays in `[0, count)`.
+	unsafe {
 		var i = 0
 		for i < count {
-			let hv = HexVal(self.src.ByteAt(self.pos + i))
-			if hv < 0 {
-				return .Err(FormatLineErr(self.line, "invalid hex digit in Unicode escape"))
+			let b = *(sp + start + i)
+			if b < b'0' || b > b'9' {
+				return -1
 			}
-			code = (code << 4) | hv
+			acc = acc * 10 + (b - b'0') as I64
 			i += 1
 		}
-		self.pos += count
-		if code > 0x10FFFF {
-			return .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
+	}
+	acc
+}
+
+// SAFETY: caller guarantees `sp` is non-null, pinned/valid for reads in `[start, end)`, with `0 <= start <= end`.
+@NoGC
+unsafe fun ParseTimeComponentPtr(sp: *U8, start: I64, end: I64) -> I64 {
+	if start + 8 > end {
+		return -1
+	}
+	var idx = start + 8
+	// SAFETY: `start + 8 <= end` and `sp` is valid for `[start, end)`; all offsets in `[start, idx]` are in bounds.
+	unsafe {
+		if *(sp + start + 2) != b':' || *(sp + start + 5) != b':' {
+			return -1
 		}
-		match Char.FromCode(code as U32) {
-			.Some(ch) => .Ok(ch)
-			.None => .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
+		let hh = ParseFixedDigitsPtr(sp, start, 2)
+		let mm = ParseFixedDigitsPtr(sp, start + 3, 2)
+		let ss = ParseFixedDigitsPtr(sp, start + 6, 2)
+		if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
+			return -1
+		}
+		if idx < end && *(sp + idx) == b'.' {
+			idx += 1
+			let fracStart = idx
+			for idx < end && IsAsciiDigit(*(sp + idx)) {
+				idx += 1
+			}
+			if idx == fracStart {
+				return -1
+			}
 		}
 	}
+	idx
+}
 
-	fun AppendEscapeToList(var self, out: List[U8], allowLineCont: Bool) -> Bool ! TomlError {
-		if self.pos >= self.src.Len() {
-			return .Err(FormatLineErr(self.line, "unterminated escape sequence"))
+// SAFETY: caller guarantees `sp` is non-null, pinned/valid for reads in `[start, end)`, with `0 <= start <= end`.
+@NoGC
+unsafe fun IsValidDatetimePtr(sp: *U8, start: I64, end: I64) -> Bool {
+	let n = end - start
+	// SAFETY: `sp` is valid for `[start, end)` by caller contract; every offset check precedes dereference.
+	unsafe {
+		if n >= 8 && *(sp + start + 2) == b':' {
+			return ParseTimeComponentPtr(sp, start, end) == end
 		}
-		let esc = self.src.ByteAt(self.pos)
-		if esc == b'b' {
-			out.Push(0x08 as U8)
-			self.pos += 1
-			return .Ok(true)
+		if n < 10 || *(sp + start + 4) != b'-' || *(sp + start + 7) != b'-' {
+			return false
 		}
-		if esc == b't' {
-			out.Push(b'\t')
-			self.pos += 1
-			return .Ok(true)
+		let year = ParseFixedDigitsPtr(sp, start, 4)
+		let month = ParseFixedDigitsPtr(sp, start + 5, 2)
+		let day = ParseFixedDigitsPtr(sp, start + 8, 2)
+		if year < 0 || month < 1 || month > 12 {
+			return false
 		}
-		if esc == b'n' {
-			out.Push(b'\n')
-			self.pos += 1
-			return .Ok(true)
+		let maxDay = DaysInMonth(year, month)
+		if day < 1 || day > maxDay {
+			return false
 		}
-		if esc == b'f' {
-			out.Push(0x0C as U8)
-			self.pos += 1
-			return .Ok(true)
+		if n == 10 {
+			return true
 		}
-		if esc == b'r' {
-			out.Push(b'\r')
-			self.pos += 1
-			return .Ok(true)
+
+		let sep = *(sp + start + 10)
+		if sep != b'T' && sep != b't' && sep != b' ' {
+			return false
 		}
-		if esc == b'"' {
-			out.Push(b'"')
-			self.pos += 1
-			return .Ok(true)
+		let afterTime = ParseTimeComponentPtr(sp, start + 11, end)
+		if afterTime < 0 {
+			return false
 		}
-		if esc == b'\\' {
-			out.Push(b'\\')
-			self.pos += 1
-			return .Ok(true)
+		if afterTime == end {
+			return true
 		}
-		if esc == b'u' {
-			self.pos += 1
-			let ch = try self.ParseUnicodeEscape(4)
-			AppendCharUtf8(out, ch)
-			return .Ok(true)
+
+		let tz = *(sp + afterTime)
+		if tz == b'Z' || tz == b'z' {
+			return afterTime + 1 == end
 		}
-		if esc == b'U' {
-			self.pos += 1
-			let ch = try self.ParseUnicodeEscape(8)
-			AppendCharUtf8(out, ch)
-			return .Ok(true)
-		}
-		if allowLineCont && (IsTomlWs(esc) || esc == b'\n' || esc == b'\r') {
-			self.SkipWs()
-			let hadNl = try self.ConsumeNewline()
-			if !hadNl {
-				return .Err(FormatLineErr(self.line, "line-ending backslash must be followed only by whitespace and newline"))
+		if tz == b'+' || tz == b'-' {
+			if afterTime + 6 != end {
+				return false
 			}
-			for self.pos < self.src.Len() {
-				if IsTomlWs(self.src.ByteAt(self.pos)) {
-					self.pos += 1
-				} else {
-					let moreNl = try self.ConsumeNewline()
-					if !moreNl {
-						break
-					}
-				}
+			if *(sp + afterTime + 3) != b':' {
+				return false
 			}
-			return .Ok(true)
+			let oh = ParseFixedDigitsPtr(sp, afterTime + 1, 2)
+			let om = ParseFixedDigitsPtr(sp, afterTime + 4, 2)
+			return oh >= 0 && oh <= 23 && om >= 0 && om <= 59
 		}
-		.Err(FormatLineErr(self.line, "invalid escape sequence in basic string"))
 	}
+	false
+}
 
-	fun ParseBasicString(var self) -> String ! TomlError {
-		let startLine = self.line
-		self.pos += 1 // '"'
-		let s = self.src
-		let n = s.Len()
-		let contentStart = self.pos
-		// SIMD fast path: unescaped single-line strings are returned as zero-copy slices.
-		var stop = contentStart
-		fixed (s) {
-			// SAFETY: `s` is pinned by `fixed`; `contentStart` is in `[0, n]`.
-			unsafe {
-				stop = ScanBasicStrPtr(s.AsPtr(), contentStart, n)
-			}
-		}
-		if stop >= n {
-			self.pos = n
-			return .Err(FormatLineErr(startLine, "unterminated basic string"))
-		}
-		let b0 = s.ByteAt(stop)
-		if b0 == b'"' {
-			self.pos = stop + 1
-			return .Ok(s[contentStart..stop])
-		}
-		if b0 == b'\n' || b0 == b'\r' {
-			self.pos = stop
-			return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
-		}
-		if b0 != b'\\' {
-			self.pos = stop
-			return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
-		}
-
-		// Slow path: string contains at least one backslash escape.
-		let out = List[U8].WithCapacity(stop - contentStart + 32)
-		if stop > contentStart {
-			AppendRawSubstr(out, s, contentStart, stop)
-		}
-		self.pos = stop + 1
-		_ = try self.AppendEscapeToList(out, false)
-		for self.pos < n {
-			let segStart = self.pos
-			var nextStop = segStart
-			fixed (s) {
-				// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n]`.
-				unsafe {
-					nextStop = ScanBasicStrPtr(s.AsPtr(), segStart, n)
-				}
-			}
-			if nextStop >= n {
-				self.pos = n
-				return .Err(FormatLineErr(startLine, "unterminated basic string"))
-			}
-			if nextStop > segStart {
-				AppendRawSubstr(out, s, segStart, nextStop)
-			}
-			let b = s.ByteAt(nextStop)
-			if b == b'"' {
-				self.pos = nextStop + 1
-				return .Ok(String.FromBytes(out.AsSlice()))
-			}
-			if b == b'\\' {
-				self.pos = nextStop + 1
-				_ = try self.AppendEscapeToList(out, false)
-				continue
-			}
-			self.pos = nextStop
-			if b == b'\n' || b == b'\r' {
-				return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
-			}
-			return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
-		}
-		.Err(FormatLineErr(startLine, "unterminated basic string"))
+/// Returns `true` if `tok` is a valid TOML v1.0 RFC 3339 / ISO 8601 Offset Date-Time, Local Date-Time, Local Date, or Local Time.
+@NoGC
+pub fun IsValidDatetime(tok: String) -> Bool {
+	let n = tok.Len()
+	if n < 8 {
+		return false
 	}
+	var valid = false
+	fixed (tok) {
+		// SAFETY: `tok` is pinned by `fixed` for the duration of the block; `tok.AsPtr()` is valid for `[0, n)` with `n >= 8`.
+		unsafe {
+			valid = IsValidDatetimePtr(tok.AsPtr(), 0, n)
+		}
+	}
+	valid
 }

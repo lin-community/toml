@@ -1,0 +1,101 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+fun TestEiselLemireMatchesSlowFloatParser(t: ^testing.Test) {
+	let lits = [
+		"6.626e-34", "-6.626e-34", "1.7976931348623157e308", "-1.7976931348623157e308",
+		"2.2250738585072014e-308", "2.225073858507201e-308", "5e-324", "1e-307", "1e308", "1e23",
+		"1e-23", "1.2345678901234567e100", "9.999999999999998e-100", "4.052184489818676e60",
+		"3.14159265358979323", "2.718281828459045", "1e-5", "1e17", "1.0000000000000002",
+		"9007199254740992.0", "9007199254740993.0",
+	]
+	for lit in lits {
+		let fastVal = match ParseTomlFloatSlice(lit, 0, lit.Len(), 1) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("fast parse failed for " + lit + ": " + e.ToString())
+				.Float(0.0)
+			}
+		}
+		let slowVal = match ParseTomlFloatSlow(lit, 1) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("slow parse failed for " + lit + ": " + e.ToString())
+				.Float(0.0)
+			}
+		}
+		let fFast = fastVal.AsFloatOr(0.0)
+		let fSlow = slowVal.AsFloatOr(0.0)
+		t.Equal(FloatToBits(fFast), FloatToBits(fSlow), "bit-exact mismatch for " + lit)
+	}
+}
+
+@Test
+fun TestRyuMatchesExactFormatFloatBroadly(t: ^testing.Test) {
+	let vals: List[F64] = [
+		5e-324, 2.225073858507201e-308, 2.2250738585072014e-308, 1e-300, 6.626e-34, 1e-23, 1e-5,
+		0.00009999999999999999, 0.0001, 0.1, 0.3, 0.12345678901234566, 1.0, 1.0000000000000002, 2.0,
+		3.141592653589793, 9.999999999999998, 1e16, 1e17, 1e23, 4.052184489818676e60,
+		1.2345678901234567e100, 1e308, 1.7976931348623157e308,
+	]
+	for v in vals {
+		let dstPos = List[U8].WithCapacity(32)
+		AppendFloatLiteralToList(dstPos, v)
+		let gotPos = String.FromBytes(dstPos.AsSlice())
+		let wantPos = ExactFormatFloat(v, false)
+		t.Equal(gotPos, wantPos, "Ryu mismatch for +" + wantPos)
+
+		let dstNeg = List[U8].WithCapacity(32)
+		AppendFloatLiteralToList(dstNeg, -v)
+		let gotNeg = String.FromBytes(dstNeg.AsSlice())
+		let wantNeg = ExactFormatFloat(v, true)
+		t.Equal(gotNeg, wantNeg, "Ryu mismatch for " + wantNeg)
+	}
+}
+
+@Test
+fun TestLargeTableHeapSortAndLongAotHeaderFormat(t: ^testing.Test) {
+	// >24 keys exercises the heapsort path in both root table and inline table formatting.
+	let root: Map[String, Value] = [:]
+	let inlineTbl: Map[String, Value] = [:]
+	var i = 39
+	for i >= 0 {
+		let k = if i < 10 {
+			"k0" + i.ToString()
+		} else {
+			"k" + i.ToString()
+		}
+		root.Set(k, .Int(i))
+		inlineTbl.Set(k, .Int(i))
+		i -= 1
+	}
+	root.Set("z_inline", .Array([.Table(inlineTbl)]))
+
+	// Long >64-byte AoT header exercises the non-cached AoT header fallback path.
+	let longKey = "very_long_array_of_tables_section_name_exceeding_sixty_four_bytes_limit_check"
+	let aotElem1: Map[String, Value] = [:]
+	aotElem1.Set("v", .Int(1))
+	let aotElem2: Map[String, Value] = [:]
+	aotElem2.Set("v", .Int(2))
+	root.Set(longKey, .Array([.Table(aotElem1), .Table(aotElem2)]))
+
+	let formatted = match FormatTable(root) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("FormatTable failed: " + e.ToString())
+			""
+		}
+	}
+	let reparsed = match Parse(formatted) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("reparse failed: " + e.ToString())
+			.Table([:])
+		}
+	}
+	t.Assert(reparsed.Equals(.Table(root)), "large table + long AoT header must round-trip identically")
+	t.Assert(formatted.StartsWith("k00 = 0\nk01 = 1\n"), "large table keys must be sorted deterministically")
+}

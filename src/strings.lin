@@ -1,0 +1,373 @@
+// TOML v1.0 single-line and multiline string lexers (basic and literal) with SIMD scanning.
+
+def Parser {
+	fun ParseUnicodeEscape(var self, count: I64) -> Char ! TomlError {
+		if self.pos + count > self.src.Len() {
+			return .Err(FormatLineErr(self.line, "incomplete Unicode escape sequence"))
+		}
+		var code: I64 = 0
+		var i = 0
+		for i < count {
+			let hv = HexVal(self.src.ByteAt(self.pos + i))
+			if hv < 0 {
+				return .Err(FormatLineErr(self.line, "invalid hex digit in Unicode escape"))
+			}
+			code = (code << 4) | hv
+			i += 1
+		}
+		self.pos += count
+		if code > 0x10FFFF {
+			return .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
+		}
+		match Char.FromCode(code as U32) {
+			.Some(ch) => .Ok(ch)
+			.None => .Err(FormatLineErr(self.line, "Unicode escape is not a valid Unicode scalar value"))
+		}
+	}
+
+	fun AppendEscapeToList(var self, out: List[U8], allowLineCont: Bool) -> Bool ! TomlError {
+		if self.pos >= self.src.Len() {
+			return .Err(FormatLineErr(self.line, "unterminated escape sequence"))
+		}
+		let esc = self.src.ByteAt(self.pos)
+		if esc == b'b' {
+			out.Push(0x08 as U8)
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b't' {
+			out.Push(b'\t')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'n' {
+			out.Push(b'\n')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'f' {
+			out.Push(0x0C as U8)
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'r' {
+			out.Push(b'\r')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'"' {
+			out.Push(b'"')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'\\' {
+			out.Push(b'\\')
+			self.pos += 1
+			return .Ok(true)
+		}
+		if esc == b'u' {
+			self.pos += 1
+			let ch = try self.ParseUnicodeEscape(4)
+			AppendCharUtf8(out, ch)
+			return .Ok(true)
+		}
+		if esc == b'U' {
+			self.pos += 1
+			let ch = try self.ParseUnicodeEscape(8)
+			AppendCharUtf8(out, ch)
+			return .Ok(true)
+		}
+		if allowLineCont && (IsTomlWs(esc) || esc == b'\n' || esc == b'\r') {
+			self.SkipWs()
+			let hadNl = try self.ConsumeNewline()
+			if !hadNl {
+				return .Err(FormatLineErr(self.line, "line-ending backslash must be followed only by whitespace and newline"))
+			}
+			for self.pos < self.src.Len() {
+				if IsTomlWs(self.src.ByteAt(self.pos)) {
+					self.pos += 1
+				} else {
+					let moreNl = try self.ConsumeNewline()
+					if !moreNl {
+						break
+					}
+				}
+			}
+			return .Ok(true)
+		}
+		.Err(FormatLineErr(self.line, "invalid escape sequence in basic string"))
+	}
+
+	fun ParseBasicString(var self) -> String ! TomlError {
+		let startLine = self.line
+		self.pos += 1 // '"'
+		let s = self.src
+		let n = s.Len()
+		let contentStart = self.pos
+		// SIMD fast path: unescaped single-line strings are returned as zero-copy slices.
+		var stop = contentStart
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `contentStart` is in `[0, n]` so `ScanBasicStrPtr` reads within `[0, n)`.
+			unsafe {
+				stop = ScanBasicStrPtr(s.AsPtr(), contentStart, n)
+			}
+		}
+		if stop >= n {
+			self.pos = n
+			return .Err(FormatLineErr(startLine, "unterminated basic string"))
+		}
+		let b0 = s.ByteAt(stop)
+		if b0 == b'"' {
+			self.pos = stop + 1
+			return .Ok(s[contentStart..stop])
+		}
+		if b0 == b'\n' || b0 == b'\r' {
+			self.pos = stop
+			return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
+		}
+		if b0 != b'\\' {
+			self.pos = stop
+			return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
+		}
+
+		// Slow path: string contains at least one backslash escape.
+		let out = List[U8].WithCapacity(stop - contentStart + 32)
+		if stop > contentStart {
+			AppendRawSubstr(out, s, contentStart, stop)
+		}
+		self.pos = stop + 1
+		_ = try self.AppendEscapeToList(out, false)
+		for self.pos < n {
+			let segStart = self.pos
+			var nextStop = segStart
+			fixed (s) {
+				// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n]` so `ScanBasicStrPtr` reads within `[0, n)`.
+				unsafe {
+					nextStop = ScanBasicStrPtr(s.AsPtr(), segStart, n)
+				}
+			}
+			if nextStop >= n {
+				self.pos = n
+				return .Err(FormatLineErr(startLine, "unterminated basic string"))
+			}
+			if nextStop > segStart {
+				AppendRawSubstr(out, s, segStart, nextStop)
+			}
+			let b = s.ByteAt(nextStop)
+			if b == b'"' {
+				self.pos = nextStop + 1
+				return .Ok(String.FromBytes(out.AsSlice()))
+			}
+			if b == b'\\' {
+				self.pos = nextStop + 1
+				_ = try self.AppendEscapeToList(out, false)
+				continue
+			}
+			self.pos = nextStop
+			if b == b'\n' || b == b'\r' {
+				return .Err(FormatLineErr(self.line, "unterminated single-line basic string"))
+			}
+			return .Err(FormatLineErr(self.line, "invalid control character in basic string"))
+		}
+		.Err(FormatLineErr(startLine, "unterminated basic string"))
+	}
+
+	fun ParseMultilineBasicString(var self) -> String ! TomlError {
+		let startLine = self.line
+		self.pos += 3 // '"""'
+		_ = try self.ConsumeNewline()
+		let s = self.src
+		let n = s.Len()
+		let out = List[U8].WithCapacity(64)
+		for self.pos < n {
+			let segStart = self.pos
+			var stop = segStart
+			fixed (s) {
+				// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n]` so `ScanBasicStrPtr` reads within `[0, n)`.
+				unsafe {
+					stop = ScanBasicStrPtr(s.AsPtr(), segStart, n)
+				}
+			}
+			if stop > segStart {
+				AppendRawSubstr(out, s, segStart, stop)
+			}
+			if stop >= n {
+				self.pos = n
+				return .Err(FormatLineErr(startLine, "unterminated multiline basic string"))
+			}
+			self.pos = stop
+			let b = s.ByteAt(stop)
+			if b == b'"' {
+				var qCount = 0
+				for self.pos + qCount < n && s.ByteAt(self.pos + qCount) == b'"' && qCount < 6 {
+					qCount += 1
+				}
+				if qCount < 3 {
+					var qi = 0
+					for qi < qCount {
+						out.Push(b'"')
+						qi += 1
+					}
+					self.pos += qCount
+					continue
+				}
+				if qCount >= 6 {
+					return .Err(FormatLineErr(self.line, "too many consecutive quotes in multiline basic string"))
+				}
+				var extra = 0
+				for extra < qCount - 3 {
+					out.Push(b'"')
+					extra += 1
+				}
+				self.pos += qCount
+				return .Ok(String.FromBytes(out.AsSlice()))
+			}
+			if b == b'\\' {
+				self.pos += 1
+				_ = try self.AppendEscapeToList(out, true)
+				continue
+			}
+			if b == b'\n' {
+				out.Push(b'\n')
+				self.pos += 1
+				self.line += 1
+				continue
+			}
+			if b == b'\r' {
+				if self.pos + 1 < n && s.ByteAt(self.pos + 1) == b'\n' {
+					out.Push(b'\n')
+					self.pos += 2
+					self.line += 1
+					continue
+				}
+				return .Err(FormatLineErr(self.line, "bare carriage return in multiline basic string"))
+			}
+			return .Err(FormatLineErr(self.line, "invalid control character in multiline basic string"))
+		}
+		.Err(FormatLineErr(startLine, "unterminated multiline basic string"))
+	}
+
+	fun ParseLiteralString(var self) -> String ! TomlError {
+		let startLine = self.line
+		self.pos += 1 // '\''
+		let s = self.src
+		let n = s.Len()
+		let contentStart = self.pos
+		var stop = contentStart
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `contentStart` is in `[0, n]` so `ScanLiteralStrPtr` reads within `[0, n)`.
+			unsafe {
+				stop = ScanLiteralStrPtr(s.AsPtr(), contentStart, n)
+			}
+		}
+		if stop >= n {
+			self.pos = n
+			return .Err(FormatLineErr(startLine, "unterminated literal string"))
+		}
+		let b = s.ByteAt(stop)
+		if b == b'\'' {
+			self.pos = stop + 1
+			return .Ok(s[contentStart..stop])
+		}
+		self.pos = stop
+		if b == b'\n' || b == b'\r' {
+			return .Err(FormatLineErr(self.line, "unterminated single-line literal string"))
+		}
+		.Err(FormatLineErr(self.line, "invalid control character in literal string"))
+	}
+
+	fun ParseMultilineLiteralString(var self) -> String ! TomlError {
+		let startLine = self.line
+		self.pos += 3 // '''
+		_ = try self.ConsumeNewline()
+		let s = self.src
+		let n = s.Len()
+		// Fast path: single-line or clean multiline literal without CRLF or embedded triple quotes
+		let firstStart = self.pos
+		var firstStop = firstStart
+		fixed (s) {
+			// SAFETY: `s` is pinned by `fixed`; `firstStart` is in `[0, n]` so `ScanLiteralStrPtr` reads within `[0, n)`.
+			unsafe {
+				firstStop = ScanLiteralStrPtr(s.AsPtr(), firstStart, n)
+			}
+		}
+		if firstStop < n && s.ByteAt(firstStop) == b'\'' {
+			var qCount = 0
+			for firstStop + qCount < n && s.ByteAt(firstStop + qCount) == b'\'' && qCount < 6 {
+				qCount += 1
+			}
+			if qCount >= 3 && qCount < 6 {
+				let endSlice = firstStop + (qCount - 3)
+				self.pos = firstStop + qCount
+				return .Ok(s[firstStart..endSlice])
+			}
+			if qCount >= 6 {
+				self.pos = firstStop
+				return .Err(FormatLineErr(self.line, "too many consecutive single quotes in multiline literal string"))
+			}
+		}
+
+		let out = List[U8].WithCapacity(64)
+		for self.pos < n {
+			let segStart = self.pos
+			var stop = segStart
+			fixed (s) {
+				// SAFETY: `s` is pinned by `fixed`; `segStart` is in `[0, n]` so `ScanLiteralStrPtr` reads within `[0, n)`.
+				unsafe {
+					stop = ScanLiteralStrPtr(s.AsPtr(), segStart, n)
+				}
+			}
+			if stop > segStart {
+				AppendRawSubstr(out, s, segStart, stop)
+			}
+			if stop >= n {
+				self.pos = n
+				return .Err(FormatLineErr(startLine, "unterminated multiline literal string"))
+			}
+			self.pos = stop
+			let b = s.ByteAt(stop)
+			if b == b'\'' {
+				var qCount = 0
+				for self.pos + qCount < n && s.ByteAt(self.pos + qCount) == b'\'' && qCount < 6 {
+					qCount += 1
+				}
+				if qCount < 3 {
+					var qi = 0
+					for qi < qCount {
+						out.Push(b'\'')
+						qi += 1
+					}
+					self.pos += qCount
+					continue
+				}
+				if qCount >= 6 {
+					return .Err(FormatLineErr(self.line, "too many consecutive single quotes in multiline literal string"))
+				}
+				var extra = 0
+				for extra < qCount - 3 {
+					out.Push(b'\'')
+					extra += 1
+				}
+				self.pos += qCount
+				return .Ok(String.FromBytes(out.AsSlice()))
+			}
+			if b == b'\n' {
+				out.Push(b'\n')
+				self.pos += 1
+				self.line += 1
+				continue
+			}
+			if b == b'\r' {
+				if self.pos + 1 < n && s.ByteAt(self.pos + 1) == b'\n' {
+					out.Push(b'\n')
+					self.pos += 2
+					self.line += 1
+					continue
+				}
+				return .Err(FormatLineErr(self.line, "bare carriage return in multiline literal string"))
+			}
+			return .Err(FormatLineErr(self.line, "invalid control character in multiline literal string"))
+		}
+		.Err(FormatLineErr(startLine, "unterminated multiline literal string"))
+	}
+}

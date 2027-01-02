@@ -1,7 +1,5 @@
 //! Pure-Lin TOML v1.0 parser, document AST, path query helpers, and deterministic serializer.
 
-import std.strings
-
 /// A dynamically typed TOML v1.0 value.
 pub enum Value {
 	Str(String)
@@ -21,26 +19,52 @@ const UTF8_BOM_2: U8 = 0xBF as U8
 const UTF8_BOM_LEN: I64 = 3
 
 @NoGC
+@Inline
 fun IsTomlWs(b: U8) -> Bool {
 	b == b' ' || b == b'\t'
 }
 
 @NoGC
+@Inline
 fun IsBareKeyChar(b: U8) -> Bool {
 	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
 }
 
 @NoGC
+@Inline
 fun IsAsciiDigit(b: U8) -> Bool {
 	b >= b'0' && b <= b'9'
 }
 
 @NoGC
+@Inline
 fun IsDisallowedSingleLineCtrl(b: U8) -> Bool {
 	(b < 0x20 as U8 && b != b'\t') || b == 0x7F as U8
 }
 
 @NoGC
+@Inline
 fun IsDisallowedMultilineCtrl(b: U8) -> Bool {
 	(b < 0x20 as U8 && b != b'\t' && b != b'\n' && b != b'\r') || b == 0x7F as U8
+}
+
+@NoGC
+@Inline
+fun IsValueDelim(b: U8) -> Bool {
+	VALUE_DELIM_LUT[b as I64] != 0u8
+}
+
+@NoGC
+@Inline
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
+	-1
 }
